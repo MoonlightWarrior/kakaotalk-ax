@@ -51,6 +51,9 @@ impl KakaoBackend for MockMcpBackend {
     fn open_room(&self, window_title: &str, _require_self: bool) -> Result<Value> {
         Ok(json!({"status": "ok", "windowTitle": window_title}))
     }
+    fn open_room_row(&self, room_name: &str, row_index: i64) -> Result<Value> {
+        Ok(json!({"status": "ok", "byRow": row_index, "requestedTitle": room_name}))
+    }
     fn close_room(&self, window_title: &str) -> Result<Value> {
         Ok(json!({"status": "ok", "windowTitle": window_title}))
     }
@@ -713,4 +716,21 @@ fn load_more_returns_a_summary_unless_items_are_requested() {
     )
     .unwrap();
     assert_eq!(full, json!({"status": "ok"}));
+}
+
+
+#[test]
+fn open_with_row_index_opens_by_position_and_refuses_require_self() {
+    use kakaotalk_ax::mcp::dispatch_tool;
+    let backend = MockMcpBackend::new();
+    let args = |v: Value| v.as_object().unwrap().clone();
+    let by_row = dispatch_tool(&backend, "kakaotalk_ax_open",
+        &args(json!({"window_title": "가상방 6", "row_index": 2}))).unwrap();
+    assert_eq!(by_row, json!({"status": "ok", "byRow": 2, "requestedTitle": "가상방 6"}));
+    let by_name = dispatch_tool(&backend, "kakaotalk_ax_open", &args(json!({"window_title": "가상방"}))).unwrap();
+    assert_eq!(by_name["windowTitle"], "가상방");
+    assert!(dispatch_tool(&backend, "kakaotalk_ax_open",
+        &args(json!({"window_title": "가상방", "row_index": 0, "require_self": true}))).is_err());
+    assert!(dispatch_tool(&backend, "kakaotalk_ax_open",
+        &args(json!({"window_title": "가상방", "row_index": "x"}))).is_err());
 }

@@ -311,13 +311,14 @@ fn fastmcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "kakaotalk_ax_open",
-            "description": "지정한 채팅방을 열고 실제 창의 원문 제목을 반환합니다. 동명 방은 중단합니다.\n\n이미 열린 창은 다시 열지 않습니다. 목록에 없으면 앱의 방 검색을 사용합니다.\nrequire_self=True는 앱에서 본인 채팅방이 확인된 경우만 허용합니다.\nWindows에서 본인 프로필명을 모를 때는 window_title='나와의 채팅'(또는 '나')과 require_self=True로 열어 정확한 windowTitle을 확인한 뒤 그 제목으로 읽기·전송하세요.\n",
+            "description": "지정한 채팅방을 열고 실제 창의 원문 제목을 반환합니다. 동명 방은 중단합니다.\n\n이미 열린 창은 다시 열지 않습니다. 목록에 없으면 앱의 방 검색을 사용합니다.\nrequire_self=True는 앱에서 본인 채팅방이 확인된 경우만 허용합니다.\nWindows에서 본인 프로필명을 모를 때는 window_title='나와의 채팅'(또는 '나')과 require_self=True로 열어 정확한 windowTitle을 확인한 뒤 그 제목으로 읽기·전송하세요.\nWindows에서 row_index를 주면 방 검색 대신 kakaotalk_ax_rooms가 돌려준 그 행(rowIndex)을 엽니다. window_title에는 rooms가 보여준 그 행의 name을 그대로 넣습니다(OCR이라 부정확해도 됨, 목록이 바뀌었는지 확인용). 결과의 windowTitle이 실제 창 제목입니다. require_self와 함께 쓸 수 없습니다.\n",
             "inputSchema": {
                 "type": "object",
                 "title": "kakaotalk_ax_openArguments",
                 "properties": {
                     "window_title": {"title": "Window Title", "type": "string"},
-                    "require_self": {"title": "Require Self", "type": "boolean", "default": false}
+                    "require_self": {"title": "Require Self", "type": "boolean", "default": false},
+                    "row_index": {"title": "Row Index", "type": "integer", "minimum": 0}
                 },
                 "required": ["window_title"]
             },
@@ -940,11 +941,21 @@ fn dispatch_tool_inner(
             backend.search_rooms(req_str(args, "query")?)
         }
         "kakaotalk_ax_open" => {
-            check_allowed_keys(args, &["window_title", "require_self"], allow_extra)?;
-            backend.open_room(
-                req_str(args, "window_title")?,
-                opt_bool(args, "require_self", false)?,
-            )
+            check_allowed_keys(args, &["window_title", "require_self", "row_index"], allow_extra)?;
+            if args.contains_key("row_index") {
+                if opt_bool(args, "require_self", false)? {
+                    return Err(KaxError::validation("row_index cannot be combined with require_self"));
+                }
+                backend.open_room_row(
+                    req_str(args, "window_title")?,
+                    opt_int(args, "row_index", 0, fastmcp_numbers)?,
+                )
+            } else {
+                backend.open_room(
+                    req_str(args, "window_title")?,
+                    opt_bool(args, "require_self", false)?,
+                )
+            }
         }
         "kakaotalk_ax_close" => {
             check_allowed_keys(args, &["window_title"], allow_extra)?;

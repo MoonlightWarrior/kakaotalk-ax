@@ -9,7 +9,7 @@
 | `rooms` (`query=""`, `scroll=false`, `limit=300`, `folder=null`) | `kakaotalk_ax_rooms` |
 | `folders` | `kakaotalk_ax_folders` |
 | `search_rooms` (`query`) | `kakaotalk_ax_search_rooms` |
-| `open_room` (`window_title`, `require_self=false`) | `kakaotalk_ax_open` |
+| `open_room` (`window_title`, `require_self=false`, `row_index=null`) | `kakaotalk_ax_open` |
 | `close_room` (`window_title`) | `kakaotalk_ax_close` |
 | `members` (`window_title`, `limit=1000`) | `kakaotalk_ax_members` |
 | `read_messages` (`window_title`, `limit=50`, `offset=0`, `snapshot_id=""`) | `kakaotalk_ax_read` |
@@ -44,6 +44,7 @@ macOS `members(window_title, limit=N)`은 열린 단체방 창의 `대화상대 
 macOS `rooms(scroll=true, limit=N)`은 채팅 목록을 맨 위부터 스크롤하며 `rowIndex` 기준으로 최대 N개(1~1000)를 모으고 원래 스크롤 위치로 되돌린다(`scope=scrolled_room_list`). `stopReason`은 `complete`·`limit`·`end_of_list`·`no_new_rows`·`user_scrolled`·`tool_call_time_limit` 중 하나이고, `historyComplete=true`는 `reportedRowCount`개를 모두 읽었고 도중에 목록이 바뀌지 않았다(`listChanged=false`)는 뜻이다. 사용자가 도중에 목록을 스크롤하면 멈추고 위치를 되돌리지 않는다(`userScrolled=true`). Windows는 `room_list_scroll_unsupported`로 막는다.
 macOS에서 `require_self=true`는 본인 배지가 있는 방을 목록에서 열어 실제 채팅 창을 확인한다. 목록에서 숨긴 자기 방은 친구 탭의 ‘내 기본프로필 → 나와의 채팅’으로 확인한다. 전송 직전에도 같은 창인지 검사한다.
 Windows `rooms`와 `search_rooms`는 `PrintWindow`와 한국어 내장 OCR로 방 이름과 미리보기를 읽는다. 각 항목은 `rowIndex`, `textExact=false`, `source=windows_ocr`, 픽셀 기반 `unread`·`isSelf`를 제공한다.
+OCR 이름은 단체방이면 인원 수가 붙고(`방 이름 6`) 한글을 잘못 읽기도 해서, 이름으로 여는 `open_room`이 실패할 수 있다. Windows에서는 `open_room(window_title=<rooms가 준 name 그대로>, row_index=<그 rowIndex>)`로 방 검색 없이 그 행을 연다. 클릭 직전에 같은 행이 같은 이름으로 그대로 있는지 다시 읽어 확인하고(아니면 `room_row_changed`·`room_list_changed`), 결과의 `windowTitle`이 실제 창 제목이다(`requestedTitle`=넘긴 이름, `rowIndex`, `roomSearchUsed=false`). 이미 열린 방이라 새 창이 안 뜨면 `room_open_not_observed`이니 `windows`로 확인한다. `require_self`와 함께 쓸 수 없고, macOS는 `room_row_open_unsupported`다.
 `require_self=true`는 공식 앱 내 프로필의 ‘나와의 채팅’ 동작으로 확인하며, Windows에서 본인 프로필명을 모를 때는 `open_room("나와의 채팅", require_self=true)`로 열어 실제 원문 `windowTitle`을 반환받을 수 있다(`send_message`는 항상 정확한 원문 제목만 허용).
 
 조회 한도 `limit`은 1~500행이다. 한 번 수집하는 최대 범위는 1000행이다. 페이지는 `nextOffset`/`snapshotId`를 다음 호출의 `offset`/`snapshot_id`로 전달한다. `snapshot_changed`면 첫 페이지부터 다시 읽는다.

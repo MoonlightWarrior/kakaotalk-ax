@@ -1607,6 +1607,89 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> KakaoBackend for Window
         })
     }
 
+    /// Windows room names come from OCR: a group room reads as "이름 6" (its member count)
+    /// and Hangul is sometimes misread, so `open_room`'s exact name match fails for them.
+    /// This opens the row `rooms` returned by position instead and reports the real title.
+    fn open_room_row(&self, room_name: &str, row_index: i64) -> Result<Value> {
+        validate_win_text(validate_title(room_name)?)?;
+        validate_integer(row_index, "row_index", 0, 1000)?;
+        self.run_desktop(WIN32_SOURCE, || {
+            let app = self.app(true)?;
+            let original_fg = self.api.get_foreground_window();
+            let mut allowed_ticks = HashSet::new();
+            allowed_ticks.insert(self.api.idle(400)?);
+            let check_no_input = |ticks: &HashSet<u32>| -> Result<()> {
+                if !ticks.contains(&self.api.last_input()?) {
+                    return Err(KaxError::blocked("user_input_active"));
+                }
+                Ok(())
+            };
+            let controls = self.room_controls(&app)?;
+            // The list `rooms` reads: the search results while a search is up, else the chats.
+            let listing = if self.api.control_text(controls.0)?.is_empty() {
+                controls.1
+            } else {
+                controls.2
+            };
+            let key = compact_ws(room_name);
+            let pick = |rows: &[RoomItem]| -> Option<(i32, i32)> {
+                rows.iter()
+                    .find(|r| r.row_index as i64 == row_index && compact_ws(&r.name) == key)
+                    .map(|r| r.point)
+            };
+            let outcome: Result<Value> = (|| {
+                if !self.api.is_window_visible(listing) {
+                    return Err(KaxError::blocked("room_list_not_visible"));
+                }
+                check_no_input(&allowed_ticks)?;
+                let Some(point) = pick(&self.list_rows(listing)?) else {
+                    return Err(KaxError::blocked("room_row_changed"));
+                };
+                let before: HashSet<usize> = self.chats(&app)?.into_iter().map(|c| c.hwnd).collect();
+                check_no_input(&allowed_ticks)?;
+                self.check_modal(&app)?;
+                // Read again right before the click: the same row must still be there.
+                if pick(&self.list_rows(listing)?) != Some(point) {
+                    return Err(KaxError::blocked("room_list_changed"));
+                }
+                check_no_input(&allowed_ticks)?;
+                self.api.click(listing, point.0, point.1, true, false)?;
+                let new_chats = until(
+                    || {
+                        let list: Vec<ChatInfo> = self
+                            .chats(&app)
+                            .ok()?
+                            .into_iter()
+                            .filter(|c| !before.contains(&c.hwnd))
+                            .collect();
+                        if list.is_empty() {
+                            None
+                        } else {
+                            Some(list)
+                        }
+                    },
+                    1.5,
+                    0.025,
+                );
+                let opened = match new_chats {
+                    Some(list) if list.len() == 1 => list.into_iter().next().unwrap(),
+                    // Nothing new: e.g. the room was already open (`windows` lists it).
+                    _ => return Err(KaxError::blocked("room_open_not_observed")),
+                };
+                self.check_chat(&opened, true)?;
+                let mut m = Map::new();
+                m.insert("windowTitle".to_string(), json!(opened.name));
+                m.insert("requestedTitle".to_string(), json!(room_name));
+                m.insert("rowIndex".to_string(), json!(row_index));
+                m.insert("alreadyOpen".to_string(), json!(false));
+                m.insert("roomSearchUsed".to_string(), json!(false));
+                Ok(response("ok", WIN32_SOURCE, m))
+            })();
+            self.restore_room_foreground(&app, original_fg, &mut allowed_ticks)?;
+            outcome
+        })
+    }
+
     fn members(&self, window_title: &str, limit: i64) -> Result<Value> {
         validate_win_text(validate_title(window_title)?)?;
         validate_integer(limit, "limit", 1, MAX_MEMBER_LIMIT)?;

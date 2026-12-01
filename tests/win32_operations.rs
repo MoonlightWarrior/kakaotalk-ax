@@ -1244,3 +1244,49 @@ fn room_folders_are_a_structured_block_on_windows() {
     }
     assert_eq!(*ocr.calls.lock().unwrap(), 0, "nothing was captured");
 }
+
+
+#[test]
+fn open_by_row_index_opens_a_group_room_whose_ocr_name_carries_its_member_count() {
+    let (api, _clip, ocr, win, _dir) = setup();
+    api.enable_main_tabs();
+    api.st.lock().unwrap().open_on_room_dblclick = Some((40, "OT-Topic5".into()));
+    api.st.lock().unwrap().custom_frame = Some(make_frame(
+        340,
+        72,
+        &[
+            (0, 0, 340, 72, (255, 255, 255)),
+            (18, 12, 58, 52, (60, 120, 200)),
+            (70, 16, 150, 32, (30, 30, 30)),
+        ],
+    ));
+    // Windows OCR reads a group room's row as its name plus the member count.
+    *ocr.lines.lock().unwrap() = vec![OcrLine {
+        text: "OT-Topic5 6".into(),
+        x: 68.0,
+        y: 12.0,
+        width: 48.0,
+        height: 16.0,
+    }];
+    // By name, the OCR'd row never equals the real title.
+    assert_eq!(win.open_room("OT-Topic5", false).unwrap()["reason"], "room_not_in_exposed_list");
+    assert_eq!(api.control_text(11501).unwrap(), "");
+    // By position: the row exactly as `rooms` reported it.
+    let rooms = win.rooms("", false, 300, None).unwrap();
+    let item = rooms["items"][0].clone();
+    assert_eq!(item["name"], "OT-Topic5 6");
+    let row = item["rowIndex"].as_i64().unwrap();
+    // A list that moved is refused before any click.
+    assert_eq!(win.open_room_row("다른 방", row).unwrap()["reason"], "room_row_changed");
+    assert_eq!(win.open_room_row("OT-Topic5 6", row + 1).unwrap()["reason"], "room_row_changed");
+    assert!(api.st.lock().unwrap().root_windows.get(&40).is_none());
+    let opened = win.open_room_row("OT-Topic5 6", row).unwrap();
+    assert_eq!(opened["status"], "ok");
+    assert_eq!(opened["windowTitle"], "OT-Topic5");     // the real title, for read/close
+    assert_eq!(opened["requestedTitle"], "OT-Topic5 6");
+    assert_eq!(opened["roomSearchUsed"], false);
+    assert_eq!(api.control_text(11501).unwrap(), "");    // the search box was never typed into
+    // And the real title reads like any open room.
+    assert_eq!(win.windows().unwrap()["items"].as_array().unwrap().iter()
+        .filter(|w| w["windowTitle"] == "OT-Topic5").count(), 1);
+}
