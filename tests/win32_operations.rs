@@ -67,6 +67,7 @@ fn idle_split_frame() -> Frame {
 }
 
 struct DesktopState {
+    show_calls: Vec<(usize, i32)>,
     root_windows: HashMap<usize, Window>,
     nodes: HashMap<usize, Vec<Window>>,
     hidden: HashSet<usize>,
@@ -170,6 +171,7 @@ impl Desktop {
                 key_batches: Vec::new(),
                 clear_selection_calls: 0,
                 gutter_clicks: Vec::new(),
+                show_calls: Vec::new(),
                 armed: false,
                 require_physical_arm: false,
                 block_restore_to: None,
@@ -333,7 +335,22 @@ impl Win32Api for Desktop {
         st.root_windows.contains_key(&hwnd)
             || st.nodes.values().any(|v| v.iter().any(|c| c.hwnd == hwnd))
     }
-    fn is_window_visible(&self, hwnd: usize) -> bool { !self.st.lock().unwrap().hidden.contains(&hwnd) }
+    // Like IsWindowVisible: a child of a hidden window is not visible either.
+    fn is_window_visible(&self, hwnd: usize) -> bool {
+        let st = self.st.lock().unwrap();
+        let mut h = hwnd;
+        for _ in 0..8 {
+            if st.hidden.contains(&h) {
+                return false;
+            }
+            let parent = st.parents.get(&h).copied().unwrap_or(h / 10);
+            if parent == 0 || parent == h {
+                break;
+            }
+            h = parent;
+        }
+        true
+    }
     fn is_window_enabled(&self, hwnd: usize) -> bool { !self.st.lock().unwrap().disabled.contains(&hwnd) }
     fn is_iconic(&self, hwnd: usize) -> bool { self.st.lock().unwrap().minimized.contains(&hwnd) }
     fn get_parent(&self, hwnd: usize) -> usize {
@@ -362,10 +379,17 @@ impl Win32Api for Desktop {
     fn bring_window_to_top(&self, _hwnd: usize) -> bool { true }
     fn show_window_async(&self, hwnd: usize, cmd: i32) -> bool {
         let mut st = self.st.lock().unwrap();
+        st.show_calls.push((hwnd, cmd));
         if cmd == 9 {
             st.minimized.remove(&hwnd);
         } else if cmd == 7 || cmd == 6 {
             st.minimized.insert(hwnd);
+        } else if cmd == 4 {
+            // SW_SHOWNOACTIVATE: shown in its last size and position (restored too).
+            st.hidden.remove(&hwnd);
+            st.minimized.remove(&hwnd);
+        } else if cmd == 0 {
+            st.hidden.insert(hwnd);
         }
         true
     }
@@ -1289,4 +1313,76 @@ fn open_by_row_index_opens_a_group_room_whose_ocr_name_carries_its_member_count(
     // And the real title reads like any open room.
     assert_eq!(win.windows().unwrap()["items"].as_array().unwrap().iter()
         .filter(|w| w["windowTitle"] == "OT-Topic5").count(), 1);
+}
+
+
+/// The room list of the row-open test: one group room whose OCR'd name carries its member count.
+fn one_group_room(api: &Desktop, ocr: &MockOcr) {
+    api.enable_main_tabs();
+    api.st.lock().unwrap().open_on_room_dblclick = Some((40, "OT-Topic5".into()));
+    api.st.lock().unwrap().custom_frame = Some(make_frame(
+        340,
+        72,
+        &[
+            (0, 0, 340, 72, (255, 255, 255)),
+            (18, 12, 58, 52, (60, 120, 200)),
+            (70, 16, 150, 32, (30, 30, 30)),
+        ],
+    ));
+    *ocr.lines.lock().unwrap() = vec![OcrLine {
+        text: "OT-Topic5 6".into(),
+        x: 68.0,
+        y: 12.0,
+        width: 48.0,
+        height: 16.0,
+    }];
+}
+
+#[test]
+fn a_main_window_in_the_tray_is_shown_without_focus_and_hidden_again() {
+    let (api, _clip, ocr, win, _dir) = setup();
+    one_group_room(&api, &ocr);
+    api.st.lock().unwrap().hidden.insert(10);           // closed to the tray
+    let rooms = win.rooms("", false, 300, None).unwrap();
+    assert_eq!(rooms["status"], "ok");
+    assert_eq!(rooms["items"][0]["name"], "OT-Topic5 6");
+    {
+        let st = api.st.lock().unwrap();
+        assert!(st.hidden.contains(&10));                // back in the tray
+        assert_eq!(st.show_calls, vec![(10, 4), (10, 0)]); // SW_SHOWNOACTIVATE, then SW_HIDE
+    }
+    api.st.lock().unwrap().show_calls.clear();
+    let opened = win.open_room_row("OT-Topic5 6", 0).unwrap();
+    assert_eq!(opened["windowTitle"], "OT-Topic5");
+    let st = api.st.lock().unwrap();
+    assert!(st.hidden.contains(&10));
+    assert!(st.root_windows.contains_key(&40) && !st.hidden.contains(&40)); // the chat stays open
+    assert_eq!(st.show_calls, vec![(10, 4), (10, 0)]);
+}
+
+#[test]
+fn lock_mode_behind_the_tray_is_reported_as_lock_mode() {
+    let (api, _clip, ocr, win, _dir) = setup();
+    one_group_room(&api, &ocr);
+    {
+        let mut st = api.st.lock().unwrap();
+        st.hidden.remove(&101);                          // KakaoTalk is in lock mode …
+        st.hidden.insert(10);                            // … and in the tray: its panels read as hidden
+    }
+    assert_eq!(win.rooms("", false, 300, None).unwrap()["reason"], "lock_mode_active");
+    assert_eq!(win.open_room_row("OT-Topic5 6", 0).unwrap()["reason"], "lock_mode_active");
+    let st = api.st.lock().unwrap();
+    assert!(st.hidden.contains(&10));                    // put back either way
+    assert!(!st.root_windows.contains_key(&40));         // nothing was opened
+}
+
+#[test]
+fn a_minimized_main_window_is_restored_and_left_open() {
+    let (api, _clip, ocr, win, _dir) = setup();
+    one_group_room(&api, &ocr);
+    api.st.lock().unwrap().minimized.insert(10);
+    assert_eq!(win.rooms("", false, 300, None).unwrap()["status"], "ok");
+    let st = api.st.lock().unwrap();
+    assert!(!st.minimized.contains(&10) && !st.hidden.contains(&10));
+    assert_eq!(st.show_calls, vec![(10, 4)]);            // no re-minimize: it could hide owned chats
 }

@@ -45,6 +45,7 @@ macOS `rooms(scroll=true, limit=N)`은 채팅 목록을 맨 위부터 스크롤�
 macOS에서 `require_self=true`는 본인 배지가 있는 방을 목록에서 열어 실제 채팅 창을 확인한다. 목록에서 숨긴 자기 방은 친구 탭의 ‘내 기본프로필 → 나와의 채팅’으로 확인한다. 전송 직전에도 같은 창인지 검사한다.
 Windows `rooms`와 `search_rooms`는 `PrintWindow`와 한국어 내장 OCR로 방 이름과 미리보기를 읽는다. 각 항목은 `rowIndex`, `textExact=false`, `source=windows_ocr`, 픽셀 기반 `unread`·`isSelf`를 제공한다.
 OCR 이름은 단체방이면 인원 수가 붙고(`방 이름 6`) 한글을 잘못 읽기도 해서, 이름으로 여는 `open_room`이 실패할 수 있다. Windows에서는 `open_room(window_title=<rooms가 준 name 그대로>, row_index=<그 rowIndex>)`로 방 검색 없이 그 행을 연다. 클릭 직전에 같은 행이 같은 이름으로 그대로 있는지 다시 읽어 확인하고(아니면 `room_row_changed`·`room_list_changed`), 결과의 `windowTitle`이 실제 창 제목이다(`requestedTitle`=넘긴 이름, `rowIndex`, `roomSearchUsed=false`). 이미 열린 방이라 새 창이 안 뜨면 `room_open_not_observed`이니 `windows`로 확인한다. `require_self`와 함께 쓸 수 없고, macOS는 `room_row_open_unsupported`다.
+Windows에서 메인 창이 트레이에 있거나(숨김) 최소화돼 있으면 `rooms`·`search_rooms`·`open_room`(require_self 제외)·`row_index` 열기는 메인 창을 포커스를 뺏지 않고(`SW_SHOWNOACTIVATE`) 띄운 뒤 읽는다. 숨겨진 창 안의 패널은 Windows가 모두 숨김으로 보고하므로 잠금모드도 띄운 다음에야 보인다 — 잠겨 있으면 `lock_mode_active`. 끝나면 트레이에 있던 창은 다시 숨기고(`SW_HIDE`), 최소화돼 있던 창은 소유한 대화창이 같이 숨을 수 있어 다시 최소화하지 않는다. 띄우지 못하면 예전처럼 `main_window_not_visible`.
 `require_self=true`는 공식 앱 내 프로필의 ‘나와의 채팅’ 동작으로 확인하며, Windows에서 본인 프로필명을 모를 때는 `open_room("나와의 채팅", require_self=true)`로 열어 실제 원문 `windowTitle`을 반환받을 수 있다(`send_message`는 항상 정확한 원문 제목만 허용).
 
 조회 한도 `limit`은 1~500행이다. 한 번 수집하는 최대 범위는 1000행이다. 페이지는 `nextOffset`/`snapshotId`를 다음 호출의 `offset`/`snapshot_id`로 전달한다. `snapshot_changed`면 첫 페이지부터 다시 읽는다.
