@@ -1678,7 +1678,8 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> KakaoBackend for Window
                         let _ = self.close_chat(&opened);
                         return Err(KaxError::blocked("target_room_title_mismatch"));
                     }
-                    self.check_chat(&opened, true)?;
+                    // KakaoTalk may still be finishing the new window: the same settling.
+                    self.settled(|| self.check_chat(&opened, true))?;
                     let mut m = Map::new();
                     m.insert("windowTitle".to_string(), json!(opened.name));
                     m.insert("alreadyOpen".to_string(), json!(false));
@@ -1768,7 +1769,8 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> KakaoBackend for Window
                         // Nothing new: e.g. the room was already open (`windows` lists it).
                         _ => return Err(KaxError::blocked("room_open_not_observed")),
                     };
-                    self.check_chat(&opened, true)?;
+                    // KakaoTalk may still be finishing the new window: the same settling.
+                    self.settled(|| self.check_chat(&opened, true))?;
                     let mut m = Map::new();
                     m.insert("windowTitle".to_string(), json!(opened.name));
                     m.insert("requestedTitle".to_string(), json!(room_name));
