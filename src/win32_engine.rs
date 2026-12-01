@@ -55,6 +55,11 @@ pub fn is_self_alias(value: &str) -> bool {
 // ShowWindow commands for the main window (main_for_rooms).
 const SW_HIDE: i32 = 0;
 const SW_SHOWNOACTIVATE: i32 = 4;
+/// How long a just-appeared window may read as a dialog (settled).
+const SETTLE_SECS: f64 = 2.5;
+/// How long the row open waits for the new chat window: KakaoTalk builds it more slowly while
+/// its main window has just come out of the tray (1.5 s was too short on a real PC, 12/02).
+const ROW_OPEN_WAIT_SECS: f64 = 6.0;
 
 fn compact_ws(value: &str) -> String {
     value.chars().filter(|c| !c.is_whitespace()).collect()
@@ -413,7 +418,7 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> WindowsAx<A, C, O> {
             std::thread::sleep(Duration::from_millis(150)); // its panels lay out
         }
         let undo = if hidden { Some(SW_HIDE) } else { None };
-        match self.app(true) {
+        match self.settled(|| self.app(true)) {
             Ok(ready) => Ok((ready, undo)),
             Err(e) => {
                 self.restore_main(app.hwnd, undo);
@@ -425,6 +430,29 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> WindowsAx<A, C, O> {
     fn restore_main(&self, hwnd: usize, undo: Option<i32>) {
         if let Some(cmd) = undo {
             self.api.show_window_async(hwnd, cmd);
+            // ShowWindowAsync returns at once: wait for the hide, so the next call sees the
+            // window in the tray (and puts it back there) instead of half-way.
+            if cmd == SW_HIDE {
+                until_bool(|| !self.api.is_window_visible(hwnd), 1.0, 0.025);
+            }
+        }
+    }
+
+    /// A window that has only just appeared reads as a dialog for a moment: a chat window
+    /// KakaoTalk is still building (no title or controls yet, so not yet a chat) or the main
+    /// window coming out of the tray. Retries `check` while it says modal_dialog_present, up
+    /// to SETTLE_SECS; any other answer, or a dialog that stays, is final.
+    fn settled<T>(&self, mut check: impl FnMut() -> Result<T>) -> Result<T> {
+        let deadline = Instant::now() + Duration::from_secs_f64(SETTLE_SECS);
+        loop {
+            match check() {
+                Err(KaxError::Blocked(reason))
+                    if reason == "modal_dialog_present" && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                other => return other,
+            }
         }
     }
 
@@ -1711,7 +1739,7 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> KakaoBackend for Window
                     };
                     let before: HashSet<usize> = self.chats(&app)?.into_iter().map(|c| c.hwnd).collect();
                     check_no_input(&allowed_ticks)?;
-                    self.check_modal(&app)?;
+                    self.settled(|| self.check_modal(&app))?;
                     // Read again right before the click: the same row must still be there.
                     if pick(&self.list_rows(listing)?) != Some(point) {
                         return Err(KaxError::blocked("room_list_changed"));
@@ -1732,7 +1760,7 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> KakaoBackend for Window
                                 Some(list)
                             }
                         },
-                        1.5,
+                        ROW_OPEN_WAIT_SECS,
                         0.025,
                     );
                     let opened = match new_chats {

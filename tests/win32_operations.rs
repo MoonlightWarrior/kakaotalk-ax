@@ -68,6 +68,10 @@ fn idle_split_frame() -> Frame {
 
 struct DesktopState {
     show_calls: Vec<(usize, i32)>,
+    /// A chat window KakaoTalk is still building: (hwnd, title, top-level polls left).
+    building: Option<(usize, String, usize)>,
+    /// > 0: a double-click opens its room through `building`, this many polls long.
+    build_delay_polls: usize,
     root_windows: HashMap<usize, Window>,
     nodes: HashMap<usize, Vec<Window>>,
     hidden: HashSet<usize>,
@@ -172,6 +176,8 @@ impl Desktop {
                 clear_selection_calls: 0,
                 gutter_clicks: Vec::new(),
                 show_calls: Vec::new(),
+                building: None,
+                build_delay_polls: 0,
                 armed: false,
                 require_physical_arm: false,
                 block_restore_to: None,
@@ -180,6 +186,38 @@ impl Desktop {
         d.add_chat(20, NAME);
         d.add_chat(30, OTHER);
         d
+    }
+
+    /// A half-built chat window: untitled, no controls, owned by the main window — it reads as
+    /// a dialog until KakaoTalk finishes it.
+    fn start_building(&self, hwnd: usize, title: &str, polls: usize) {
+        let mut st = self.st.lock().unwrap();
+        st.root_windows.insert(
+            hwnd,
+            Window { hwnd, cls: "EVA_Window_Dblclk".into(), name: String::new(), control_id: 0 },
+        );
+        st.owners.insert(hwnd, 10);
+        st.building = Some((hwnd, title.into(), polls));
+    }
+
+    fn tick_building(&self) {
+        let done = {
+            let mut st = self.st.lock().unwrap();
+            match st.building.take() {
+                Some((hwnd, title, n)) if n <= 1 => {
+                    st.owners.remove(&hwnd);
+                    Some((hwnd, title))
+                }
+                Some((hwnd, title, n)) => {
+                    st.building = Some((hwnd, title, n - 1));
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some((hwnd, title)) = done {
+            self.add_chat(hwnd, &title);
+        }
     }
 
     fn add_chat(&self, hwnd: usize, name: &str) {
@@ -282,6 +320,9 @@ impl Desktop {
 
 impl Win32Api for Desktop {
     fn handles(&self, parent: Option<usize>) -> Vec<usize> {
+        if parent.is_none() {
+            self.tick_building();
+        }
         let st = self.st.lock().unwrap();
         match parent {
             None => st.root_windows.keys().copied().collect(),
@@ -450,6 +491,12 @@ impl Win32Api for Desktop {
             } else if (hwnd == 11502 || hwnd == 11503) && double {
                 if let Some((new_hwnd, title)) = st.open_on_room_dblclick.clone() {
                     st.foreground = new_hwnd;
+                    if st.build_delay_polls > 0 {
+                        let polls = st.build_delay_polls;
+                        drop(st);
+                        self.start_building(new_hwnd, &title, polls);
+                        return Ok(());
+                    }
                     add_new = Some((new_hwnd, title));
                 }
             } else {
@@ -1385,4 +1432,40 @@ fn a_minimized_main_window_is_restored_and_left_open() {
     let st = api.st.lock().unwrap();
     assert!(!st.minimized.contains(&10) && !st.hidden.contains(&10));
     assert_eq!(st.show_calls, vec![(10, 4)]);            // no re-minimize: it could hide owned chats
+}
+
+
+#[test]
+fn a_chat_window_that_takes_a_while_to_build_is_waited_for() {
+    // 12/02 on a real PC: from the tray, every row open hit room_open_not_observed (1.5 s
+    // was too short) and the next open hit modal_dialog_present (the half-built window).
+    let (api, _clip, ocr, win, _dir) = setup();
+    one_group_room(&api, &ocr);
+    {
+        let mut st = api.st.lock().unwrap();
+        st.hidden.insert(10);
+        st.build_delay_polls = 90; // ~2.3 s of the 25 ms polling
+    }
+    let opened = win.open_room_row("OT-Topic5 6", 0).unwrap();
+    assert_eq!(opened["status"], "ok");
+    assert_eq!(opened["windowTitle"], "OT-Topic5");
+    assert!(api.st.lock().unwrap().hidden.contains(&10)); // back in the tray
+}
+
+#[test]
+fn a_half_built_window_is_waited_out_but_a_real_dialog_still_blocks() {
+    let (api, _clip, ocr, win, _dir) = setup();
+    one_group_room(&api, &ocr);
+    api.start_building(70, "다른 방", 12); // finishes after a few checks
+    assert_eq!(win.rooms("", false, 300, None).unwrap()["status"], "ok");
+    // One that never finishes is a dialog: still refused (after SETTLE_SECS).
+    {
+        let mut st = api.st.lock().unwrap();
+        st.root_windows.insert(
+            80,
+            Window { hwnd: 80, cls: "EVA_Window_Dblclk".into(), name: String::new(), control_id: 0 },
+        );
+        st.owners.insert(80, 10);
+    }
+    assert_eq!(win.rooms("", false, 300, None).unwrap()["reason"], "modal_dialog_present");
 }
