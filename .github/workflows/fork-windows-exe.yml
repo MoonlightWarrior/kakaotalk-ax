@@ -1,0 +1,39 @@
+# Fork only (MoonlightWarrior): build kax.exe from this fork's main for personal use
+# until the row_index change is upstream. Upstream's Release workflow is disabled here.
+name: Fork Windows exe
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Unit and mock Win32 tests
+        run: cargo test --locked
+      - name: Build Windows x64 binary
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+      - name: Package with a checksum
+        shell: pwsh
+        run: |
+          $exe = "target/x86_64-pc-windows-msvc/release/kax.exe"
+          & $exe --version
+          Compress-Archive -Path $exe -DestinationPath kax-windows-x86_64.zip
+          $hash = (Get-FileHash kax-windows-x86_64.zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  kax-windows-x86_64.zip" | Out-File -Encoding ascii checksums.txt
+          Get-Content checksums.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kax-windows-x86_64-${{ github.sha }}
+          path: |
+            kax-windows-x86_64.zip
+            checksums.txt
