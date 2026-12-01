@@ -72,6 +72,10 @@ struct DesktopState {
     building: Option<(usize, String, usize)>,
     /// > 0: a double-click opens its room through `building`, this many polls long.
     build_delay_polls: usize,
+    /// After a built chat window is finished, an untitled owned window stays this many polls
+    /// (12/02 on a real PC: the check right after the room opened still saw a "dialog").
+    afterglow_polls: usize,
+    afterglow: Option<(usize, usize)>,
     root_windows: HashMap<usize, Window>,
     nodes: HashMap<usize, Vec<Window>>,
     hidden: HashSet<usize>,
@@ -178,6 +182,8 @@ impl Desktop {
                 show_calls: Vec::new(),
                 building: None,
                 build_delay_polls: 0,
+                afterglow_polls: 0,
+                afterglow: None,
                 armed: false,
                 require_physical_arm: false,
                 block_restore_to: None,
@@ -203,9 +209,26 @@ impl Desktop {
     fn tick_building(&self) {
         let done = {
             let mut st = self.st.lock().unwrap();
+            match st.afterglow.take() {
+                Some((hwnd, n)) if n <= 1 => {
+                    st.root_windows.remove(&hwnd);
+                    st.owners.remove(&hwnd);
+                }
+                Some((hwnd, n)) => st.afterglow = Some((hwnd, n - 1)),
+                None => {}
+            }
             match st.building.take() {
                 Some((hwnd, title, n)) if n <= 1 => {
                     st.owners.remove(&hwnd);
+                    if st.afterglow_polls > 0 {
+                        let glow = hwnd + 5;
+                        st.root_windows.insert(
+                            glow,
+                            Window { hwnd: glow, cls: "EVA_Window_Dblclk".into(), name: String::new(), control_id: 0 },
+                        );
+                        st.owners.insert(glow, 10);
+                        st.afterglow = Some((glow, st.afterglow_polls));
+                    }
                     Some((hwnd, title))
                 }
                 Some((hwnd, title, n)) => {
@@ -1468,4 +1491,23 @@ fn a_half_built_window_is_waited_out_but_a_real_dialog_still_blocks() {
         st.owners.insert(80, 10);
     }
     assert_eq!(win.rooms("", false, 300, None).unwrap()["reason"], "modal_dialog_present");
+}
+
+
+#[test]
+fn a_dialog_like_window_right_after_the_room_opens_is_waited_out() {
+    // 12/02, build 3: one call now opened the room but still ended with modal_dialog_present —
+    // the readiness check right after the open saw KakaoTalk still finishing.
+    let (api, _clip, ocr, win, _dir) = setup();
+    one_group_room(&api, &ocr);
+    {
+        let mut st = api.st.lock().unwrap();
+        st.hidden.insert(10);
+        st.build_delay_polls = 20;
+        st.afterglow_polls = 15;
+    }
+    let opened = win.open_room_row("OT-Topic5 6", 0).unwrap();
+    assert_eq!(opened["status"], "ok");
+    assert_eq!(opened["windowTitle"], "OT-Topic5");
+    assert!(api.st.lock().unwrap().hidden.contains(&10));
 }
