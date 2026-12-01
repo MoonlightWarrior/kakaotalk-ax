@@ -52,6 +52,10 @@ pub fn is_self_alias(value: &str) -> bool {
     )
 }
 
+// ShowWindow commands for the main window (main_for_rooms).
+const SW_HIDE: i32 = 0;
+const SW_SHOWNOACTIVATE: i32 = 4;
+
 fn compact_ws(value: &str) -> String {
     value.chars().filter(|c| !c.is_whitespace()).collect()
 }
@@ -381,6 +385,47 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> WindowsAx<A, C, O> {
             return Err(KaxError::blocked("target_room_window_changed"));
         }
         Ok(actual)
+    }
+
+    /// The main window, shown for a room-list operation. KakaoTalk usually sits in the tray
+    /// (hidden), and while it is hidden Windows reports every panel inside it as hidden too —
+    /// the lock-mode panel included, so lock mode can't be seen and `tab` stops with
+    /// `main_window_not_visible`. Shows it without activating it (no focus taken), waits for it,
+    /// then checks readiness (lock mode, login, dialogs) for real. The second value is what
+    /// `restore_main` does afterwards: a window that was in the tray goes back there. A
+    /// minimized one is left restored (re-minimizing could hide chat windows it owns).
+    fn main_for_rooms(&self) -> Result<(AppInfo, Option<i32>)> {
+        let app = self.app(false)?;
+        let hidden = !self.api.is_window_visible(app.hwnd);
+        if hidden || self.api.is_iconic(app.hwnd) {
+            self.api.show_window_async(app.hwnd, SW_SHOWNOACTIVATE);
+            let shown = until_bool(
+                || self.api.is_window_visible(app.hwnd) && !self.api.is_iconic(app.hwnd),
+                1.5,
+                0.025,
+            );
+            if !shown {
+                if hidden {
+                    self.api.show_window_async(app.hwnd, SW_HIDE);
+                }
+                return Err(KaxError::blocked("main_window_not_visible"));
+            }
+            std::thread::sleep(Duration::from_millis(150)); // its panels lay out
+        }
+        let undo = if hidden { Some(SW_HIDE) } else { None };
+        match self.app(true) {
+            Ok(ready) => Ok((ready, undo)),
+            Err(e) => {
+                self.restore_main(app.hwnd, undo);
+                Err(e)
+            }
+        }
+    }
+
+    fn restore_main(&self, hwnd: usize, undo: Option<i32>) {
+        if let Some(cmd) = undo {
+            self.api.show_window_async(hwnd, cmd);
+        }
     }
 
     fn tab(&self, app: &AppInfo, tab_id: i32) -> Result<usize> {
@@ -1460,143 +1505,158 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> KakaoBackend for Window
             return Ok(blocked_response(OCR_SOURCE, "room_list_scroll_unsupported"));
         }
         self.run_desktop(OCR_SOURCE, || {
-            let app = self.app(true)?;
-            let controls = self.room_controls(&app)?;
-            let previous = self.api.control_text(controls.0)?;
-            let listing = if previous.is_empty() {
-                controls.1
-            } else {
-                controls.2
-            };
-            if !self.api.is_window_visible(listing) {
-                return Err(KaxError::blocked("room_list_not_visible"));
-            }
-            let items = self.list_rows(listing)?;
-            let needle = caseless::default_case_fold_str(query);
-            let filtered: Vec<RoomItem> = items
-                .iter()
-                .filter(|i| caseless::default_case_fold_str(&i.name).contains(&needle))
-                .cloned()
-                .collect();
-            Ok(Self::room_output(&filtered, query, &previous, items.len()))
+            let (app, undo) = self.main_for_rooms()?;
+            let out = (|| {
+                let controls = self.room_controls(&app)?;
+                let previous = self.api.control_text(controls.0)?;
+                let listing = if previous.is_empty() {
+                    controls.1
+                } else {
+                    controls.2
+                };
+                if !self.api.is_window_visible(listing) {
+                    return Err(KaxError::blocked("room_list_not_visible"));
+                }
+                let items = self.list_rows(listing)?;
+                let needle = caseless::default_case_fold_str(query);
+                let filtered: Vec<RoomItem> = items
+                    .iter()
+                    .filter(|i| caseless::default_case_fold_str(&i.name).contains(&needle))
+                    .cloned()
+                    .collect();
+                Ok(Self::room_output(&filtered, query, &previous, items.len()))
+            })();
+            self.restore_main(app.hwnd, undo);
+            out
         })
     }
 
     fn search_rooms(&self, query: &str) -> Result<Value> {
         validate_win_text(validate_query_text(query, true)?)?;
         self.run_desktop(OCR_SOURCE, || {
-            let app = self.app(true)?;
-            self.api.idle(400)?;
-            let controls = self.room_controls(&app)?;
-            let listing = self.room_query(controls, query)?;
-            let items = self.list_rows(listing)?;
-            Ok(Self::room_output(&items, query, query, items.len()))
+            let (app, undo) = self.main_for_rooms()?;
+            let out = (|| {
+                self.api.idle(400)?;
+                let controls = self.room_controls(&app)?;
+                let listing = self.room_query(controls, query)?;
+                let items = self.list_rows(listing)?;
+                Ok(Self::room_output(&items, query, query, items.len()))
+            })();
+            self.restore_main(app.hwnd, undo);
+            out
         })
     }
 
     fn open_room(&self, window_title: &str, require_self: bool) -> Result<Value> {
         validate_win_text(validate_title(window_title)?)?;
         self.run_desktop(WIN32_SOURCE, || {
-            let app = self.app(true)?;
-            let existing = self.exact_chat(&app, window_title, true)?;
-            if require_self {
-                let target_name = if existing.is_none() && is_self_alias(window_title) {
-                    None
-                } else {
-                    Some(window_title)
-                };
-                let (chat, already) = self.verify_self(&app, target_name, existing.as_ref())?;
-                let mut m = Map::new();
-                m.insert("windowTitle".to_string(), json!(chat.name));
-                m.insert("alreadyOpen".to_string(), json!(already));
-                m.insert("isSelf".to_string(), json!(true));
-                return Ok(response("ok", WIN32_SOURCE, m));
-            }
-            if let Some(chat) = existing {
-                let mut m = Map::new();
-                m.insert("windowTitle".to_string(), json!(chat.name));
-                m.insert("alreadyOpen".to_string(), json!(true));
-                return Ok(response("ok", WIN32_SOURCE, m));
-            }
-
-            let original_fg = self.api.get_foreground_window();
-            let mut allowed_ticks = HashSet::new();
-            allowed_ticks.insert(self.api.idle(400)?);
-
-            let check_no_input = |ticks: &HashSet<u32>| -> Result<()> {
-                if !ticks.contains(&self.api.last_input()?) {
-                    return Err(KaxError::blocked("user_input_active"));
-                }
-                Ok(())
+            // The self-chat check (send path) keeps stopping at a hidden main window
+            // instead of showing it; plain opening shows it like the room list does.
+            let (app, undo) = if require_self {
+                (self.app(true)?, None)
+            } else {
+                self.main_for_rooms()?
             };
-
-            let controls = self.room_controls(&app)?;
-            let previous = self.api.control_text(controls.0)?;
-            let outcome: Result<Value> = (|| {
-                check_no_input(&allowed_ticks)?;
-                let listing = self.room_query(controls, window_title)?;
-                let rows = self.list_rows(listing)?;
-                let key_target = compact_ws(window_title);
-                let matches: Vec<&RoomItem> = rows
-                    .iter()
-                    .filter(|r| compact_ws(&r.name) == key_target)
-                    .collect();
-                if matches.len() != 1 {
-                    return Err(KaxError::blocked(if matches.is_empty() {
-                        "room_not_in_exposed_list"
+            let result = (|| -> Result<Value> {
+                let existing = self.exact_chat(&app, window_title, true)?;
+                if require_self {
+                    let target_name = if existing.is_none() && is_self_alias(window_title) {
+                        None
                     } else {
-                        "target_room_ambiguous"
-                    }));
+                        Some(window_title)
+                    };
+                    let (chat, already) = self.verify_self(&app, target_name, existing.as_ref())?;
+                    let mut m = Map::new();
+                    m.insert("windowTitle".to_string(), json!(chat.name));
+                    m.insert("alreadyOpen".to_string(), json!(already));
+                    m.insert("isSelf".to_string(), json!(true));
+                    return Ok(response("ok", WIN32_SOURCE, m));
                 }
-                let before: HashSet<usize> = self.chats(&app)?.into_iter().map(|c| c.hwnd).collect();
-                check_no_input(&allowed_ticks)?;
-                self.check_modal(&app)?;
-                let verified = self.list_rows(listing)?;
-                let verified_matches: Vec<&RoomItem> = verified
-                    .iter()
-                    .filter(|r| compact_ws(&r.name) == key_target)
-                    .collect();
-                if verified_matches.len() != 1 || verified_matches[0].point != matches[0].point {
-                    return Err(KaxError::blocked("room_list_changed"));
+                if let Some(chat) = existing {
+                    let mut m = Map::new();
+                    m.insert("windowTitle".to_string(), json!(chat.name));
+                    m.insert("alreadyOpen".to_string(), json!(true));
+                    return Ok(response("ok", WIN32_SOURCE, m));
                 }
-                check_no_input(&allowed_ticks)?;
-                let (px, py) = matches[0].point;
-                self.api.click(listing, px, py, true, false)?;
-                let new_chats = until(
-                    || {
-                        let list: Vec<ChatInfo> = self
-                            .chats(&app)
-                            .ok()?
-                            .into_iter()
-                            .filter(|c| !before.contains(&c.hwnd))
-                            .collect();
-                        if list.is_empty() {
-                            None
-                        } else {
-                            Some(list)
-                        }
-                    },
-                    1.5,
-                    0.025,
-                );
-                let Some(new_chats) = new_chats else {
-                    return Err(KaxError::blocked("room_open_not_observed"));
+
+                let original_fg = self.api.get_foreground_window();
+                let mut allowed_ticks = HashSet::new();
+                allowed_ticks.insert(self.api.idle(400)?);
+
+                let check_no_input = |ticks: &HashSet<u32>| -> Result<()> {
+                    if !ticks.contains(&self.api.last_input()?) {
+                        return Err(KaxError::blocked("user_input_active"));
+                    }
+                    Ok(())
                 };
-                if new_chats.len() != 1 {
-                    return Err(KaxError::blocked("room_open_not_observed"));
-                }
-                let opened = new_chats.into_iter().next().unwrap();
-                if opened.name != window_title {
-                    let _ = self.close_chat(&opened);
-                    return Err(KaxError::blocked("target_room_title_mismatch"));
-                }
-                self.check_chat(&opened, true)?;
-                let mut m = Map::new();
-                m.insert("windowTitle".to_string(), json!(opened.name));
-                m.insert("alreadyOpen".to_string(), json!(false));
-                m.insert("roomSearchUsed".to_string(), json!(true));
-                m.insert("roomSearchRestored".to_string(), json!(true));
-                Ok(response("ok", WIN32_SOURCE, m))
+
+                let controls = self.room_controls(&app)?;
+                let previous = self.api.control_text(controls.0)?;
+                let outcome: Result<Value> = (|| {
+                    check_no_input(&allowed_ticks)?;
+                    let listing = self.room_query(controls, window_title)?;
+                    let rows = self.list_rows(listing)?;
+                    let key_target = compact_ws(window_title);
+                    let matches: Vec<&RoomItem> = rows
+                        .iter()
+                        .filter(|r| compact_ws(&r.name) == key_target)
+                        .collect();
+                    if matches.len() != 1 {
+                        return Err(KaxError::blocked(if matches.is_empty() {
+                            "room_not_in_exposed_list"
+                        } else {
+                            "target_room_ambiguous"
+                        }));
+                    }
+                    let before: HashSet<usize> = self.chats(&app)?.into_iter().map(|c| c.hwnd).collect();
+                    check_no_input(&allowed_ticks)?;
+                    self.check_modal(&app)?;
+                    let verified = self.list_rows(listing)?;
+                    let verified_matches: Vec<&RoomItem> = verified
+                        .iter()
+                        .filter(|r| compact_ws(&r.name) == key_target)
+                        .collect();
+                    if verified_matches.len() != 1 || verified_matches[0].point != matches[0].point {
+                        return Err(KaxError::blocked("room_list_changed"));
+                    }
+                    check_no_input(&allowed_ticks)?;
+                    let (px, py) = matches[0].point;
+                    self.api.click(listing, px, py, true, false)?;
+                    let new_chats = until(
+                        || {
+                            let list: Vec<ChatInfo> = self
+                                .chats(&app)
+                                .ok()?
+                                .into_iter()
+                                .filter(|c| !before.contains(&c.hwnd))
+                                .collect();
+                            if list.is_empty() {
+                                None
+                            } else {
+                                Some(list)
+                            }
+                        },
+                        1.5,
+                        0.025,
+                    );
+                    let Some(new_chats) = new_chats else {
+                        return Err(KaxError::blocked("room_open_not_observed"));
+                    };
+                    if new_chats.len() != 1 {
+                        return Err(KaxError::blocked("room_open_not_observed"));
+                    }
+                    let opened = new_chats.into_iter().next().unwrap();
+                    if opened.name != window_title {
+                        let _ = self.close_chat(&opened);
+                        return Err(KaxError::blocked("target_room_title_mismatch"));
+                    }
+                    self.check_chat(&opened, true)?;
+                    let mut m = Map::new();
+                    m.insert("windowTitle".to_string(), json!(opened.name));
+                    m.insert("alreadyOpen".to_string(), json!(false));
+                    m.insert("roomSearchUsed".to_string(), json!(true));
+                    m.insert("roomSearchRestored".to_string(), json!(true));
+                    Ok(response("ok", WIN32_SOURCE, m))
             })();
 
             if self.api.control_text(controls.0).ok().as_deref() == Some(window_title) {
@@ -1604,6 +1664,9 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> KakaoBackend for Window
             }
             self.restore_room_foreground(&app, original_fg, &mut allowed_ticks)?;
             outcome
+            })();
+            self.restore_main(app.hwnd, undo);
+            result
         })
     }
 
@@ -1614,79 +1677,83 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> KakaoBackend for Window
         validate_win_text(validate_title(room_name)?)?;
         validate_integer(row_index, "row_index", 0, 1000)?;
         self.run_desktop(WIN32_SOURCE, || {
-            let app = self.app(true)?;
-            let original_fg = self.api.get_foreground_window();
-            let mut allowed_ticks = HashSet::new();
-            allowed_ticks.insert(self.api.idle(400)?);
-            let check_no_input = |ticks: &HashSet<u32>| -> Result<()> {
-                if !ticks.contains(&self.api.last_input()?) {
-                    return Err(KaxError::blocked("user_input_active"));
-                }
-                Ok(())
-            };
-            let controls = self.room_controls(&app)?;
-            // The list `rooms` reads: the search results while a search is up, else the chats.
-            let listing = if self.api.control_text(controls.0)?.is_empty() {
-                controls.1
-            } else {
-                controls.2
-            };
-            let key = compact_ws(room_name);
-            let pick = |rows: &[RoomItem]| -> Option<(i32, i32)> {
-                rows.iter()
-                    .find(|r| r.row_index as i64 == row_index && compact_ws(&r.name) == key)
-                    .map(|r| r.point)
-            };
-            let outcome: Result<Value> = (|| {
-                if !self.api.is_window_visible(listing) {
-                    return Err(KaxError::blocked("room_list_not_visible"));
-                }
-                check_no_input(&allowed_ticks)?;
-                let Some(point) = pick(&self.list_rows(listing)?) else {
-                    return Err(KaxError::blocked("room_row_changed"));
+            let (app, undo) = self.main_for_rooms()?;
+            let result = (|| -> Result<Value> {
+                let original_fg = self.api.get_foreground_window();
+                let mut allowed_ticks = HashSet::new();
+                allowed_ticks.insert(self.api.idle(400)?);
+                let check_no_input = |ticks: &HashSet<u32>| -> Result<()> {
+                    if !ticks.contains(&self.api.last_input()?) {
+                        return Err(KaxError::blocked("user_input_active"));
+                    }
+                    Ok(())
                 };
-                let before: HashSet<usize> = self.chats(&app)?.into_iter().map(|c| c.hwnd).collect();
-                check_no_input(&allowed_ticks)?;
-                self.check_modal(&app)?;
-                // Read again right before the click: the same row must still be there.
-                if pick(&self.list_rows(listing)?) != Some(point) {
-                    return Err(KaxError::blocked("room_list_changed"));
-                }
-                check_no_input(&allowed_ticks)?;
-                self.api.click(listing, point.0, point.1, true, false)?;
-                let new_chats = until(
-                    || {
-                        let list: Vec<ChatInfo> = self
-                            .chats(&app)
-                            .ok()?
-                            .into_iter()
-                            .filter(|c| !before.contains(&c.hwnd))
-                            .collect();
-                        if list.is_empty() {
-                            None
-                        } else {
-                            Some(list)
-                        }
-                    },
-                    1.5,
-                    0.025,
-                );
-                let opened = match new_chats {
-                    Some(list) if list.len() == 1 => list.into_iter().next().unwrap(),
-                    // Nothing new: e.g. the room was already open (`windows` lists it).
-                    _ => return Err(KaxError::blocked("room_open_not_observed")),
+                let controls = self.room_controls(&app)?;
+                // The list `rooms` reads: the search results while a search is up, else the chats.
+                let listing = if self.api.control_text(controls.0)?.is_empty() {
+                    controls.1
+                } else {
+                    controls.2
                 };
-                self.check_chat(&opened, true)?;
-                let mut m = Map::new();
-                m.insert("windowTitle".to_string(), json!(opened.name));
-                m.insert("requestedTitle".to_string(), json!(room_name));
-                m.insert("rowIndex".to_string(), json!(row_index));
-                m.insert("alreadyOpen".to_string(), json!(false));
-                m.insert("roomSearchUsed".to_string(), json!(false));
-                Ok(response("ok", WIN32_SOURCE, m))
+                let key = compact_ws(room_name);
+                let pick = |rows: &[RoomItem]| -> Option<(i32, i32)> {
+                    rows.iter()
+                        .find(|r| r.row_index as i64 == row_index && compact_ws(&r.name) == key)
+                        .map(|r| r.point)
+                };
+                let outcome: Result<Value> = (|| {
+                    if !self.api.is_window_visible(listing) {
+                        return Err(KaxError::blocked("room_list_not_visible"));
+                    }
+                    check_no_input(&allowed_ticks)?;
+                    let Some(point) = pick(&self.list_rows(listing)?) else {
+                        return Err(KaxError::blocked("room_row_changed"));
+                    };
+                    let before: HashSet<usize> = self.chats(&app)?.into_iter().map(|c| c.hwnd).collect();
+                    check_no_input(&allowed_ticks)?;
+                    self.check_modal(&app)?;
+                    // Read again right before the click: the same row must still be there.
+                    if pick(&self.list_rows(listing)?) != Some(point) {
+                        return Err(KaxError::blocked("room_list_changed"));
+                    }
+                    check_no_input(&allowed_ticks)?;
+                    self.api.click(listing, point.0, point.1, true, false)?;
+                    let new_chats = until(
+                        || {
+                            let list: Vec<ChatInfo> = self
+                                .chats(&app)
+                                .ok()?
+                                .into_iter()
+                                .filter(|c| !before.contains(&c.hwnd))
+                                .collect();
+                            if list.is_empty() {
+                                None
+                            } else {
+                                Some(list)
+                            }
+                        },
+                        1.5,
+                        0.025,
+                    );
+                    let opened = match new_chats {
+                        Some(list) if list.len() == 1 => list.into_iter().next().unwrap(),
+                        // Nothing new: e.g. the room was already open (`windows` lists it).
+                        _ => return Err(KaxError::blocked("room_open_not_observed")),
+                    };
+                    self.check_chat(&opened, true)?;
+                    let mut m = Map::new();
+                    m.insert("windowTitle".to_string(), json!(opened.name));
+                    m.insert("requestedTitle".to_string(), json!(room_name));
+                    m.insert("rowIndex".to_string(), json!(row_index));
+                    m.insert("alreadyOpen".to_string(), json!(false));
+                    m.insert("roomSearchUsed".to_string(), json!(false));
+                    Ok(response("ok", WIN32_SOURCE, m))
             })();
             self.restore_room_foreground(&app, original_fg, &mut allowed_ticks)?;
             outcome
+            })();
+            self.restore_main(app.hwnd, undo);
+            result
         })
     }
 
