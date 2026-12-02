@@ -359,12 +359,13 @@ impl<A: Win32Api, S: ClipboardSys> Clipboard<A, S> {
         Ok(ClipboardOpenGuard { sys: &self.sys })
     }
 
+    /// `GetClipboardSequenceNumber` returns 0 both when the window station
+    /// denies clipboard access and when nothing has been copied since logon
+    /// (e.g. right after a reboot). Missing access already fails earlier, at
+    /// `OpenClipboard` (`clipboard_busy`), and a copy that never lands still
+    /// ends in `clipboard_copy_not_observed`, so 0 is a valid baseline here.
     fn sequence(&self) -> Result<u32> {
-        let n = self.sys.get_sequence_number();
-        if n == 0 {
-            return Err(KaxError::blocked("clipboard_sequence_unavailable"));
-        }
-        Ok(n)
+        Ok(self.sys.get_sequence_number())
     }
 
     fn restore(

@@ -249,6 +249,41 @@ fn original_unicode_image_file_and_registered_formats_restored() {
 }
 
 #[test]
+fn copy_works_when_nothing_was_copied_since_logon() {
+    // GetClipboardSequenceNumber is 0 until the first clipboard change of the session.
+    let (clip, api, st) = make_clip();
+    st.lock().unwrap().seq = 0;
+    let mut guard = ForegroundGuard::new(api.as_ref()).unwrap();
+    let st_copy = Arc::clone(&st);
+    let exact = clip
+        .copy_chat(
+            42,
+            &mut |_| {
+                let mut s = st_copy.lock().unwrap();
+                s.seq += 1;
+                s.owner = 42;
+                Ok(())
+            },
+            &mut guard,
+            &mut || Ok(()),
+        )
+        .unwrap();
+    assert_eq!(exact, "원문 🧪");
+    assert_eq!(st.lock().unwrap().empty_calls, 1);
+}
+
+#[test]
+fn copy_not_observed_when_sequence_stays_zero() {
+    let (clip, api, st) = make_clip();
+    st.lock().unwrap().seq = 0;
+    let mut guard = ForegroundGuard::new(api.as_ref()).unwrap();
+    let err = clip
+        .copy_chat(42, &mut |_| Ok(()), &mut guard, &mut || Ok(()))
+        .unwrap_err();
+    assert!(format!("{err:?}").contains("clipboard_copy_not_observed"), "{err:?}");
+}
+
+#[test]
 fn restore_runs_on_copy_and_decode_failures() {
     let (clip, api, st) = make_clip();
     st.lock().unwrap().unicode_bytes = vec![0x00, 0xD8, 0x00, 0x00];
