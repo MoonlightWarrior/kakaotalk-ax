@@ -462,6 +462,45 @@ fn strip_self_prefix(name: String, is_self: bool) -> String {
     name
 }
 
+/// `[x0, x1) x [y0, y1)` of `source` redrawn for OCR: each pixel's difference from its row's
+/// background (`background(y)`) as gray on white, inside a white `margin`.
+fn text_on_white<B>(
+    source: &Frame,
+    (x0, x1): (usize, usize),
+    (y0, y1): (usize, usize),
+    background: B,
+    margin: usize,
+) -> Frame
+where
+    B: Fn(usize) -> (u8, u8, u8),
+{
+    let x1 = x1.min(source.width).max(x0);
+    let y1 = y1.min(source.height).max(y0);
+    let width = x1 - x0 + 2 * margin;
+    let height = y1 - y0 + 2 * margin;
+    let mut data = vec![255u8; width * height * 4];
+    for px in data.chunks_exact_mut(4) {
+        px[3] = 0;
+    }
+    for y in y0..y1 {
+        let bg = background(y);
+        for x in x0..x1 {
+            let p = source.pixel(x, y);
+            let d = (p.0 as i32 - bg.0 as i32)
+                .abs()
+                .max((p.1 as i32 - bg.1 as i32).abs())
+                .max((p.2 as i32 - bg.2 as i32).abs());
+            // Stretch a little: text on a gray hover background has less contrast.
+            let v = 255 - (d * 5 / 4).min(255) as u8;
+            let i = ((y - y0 + margin) * width + (x - x0 + margin)) * 4;
+            data[i] = v;
+            data[i + 1] = v;
+            data[i + 2] = v;
+        }
+    }
+    Frame::new(width, height, data)
+}
+
 /// The right end of the text that starts at `x0`, over the pixel rows `[y0, y1)`: the last
 /// inked column (against each row's own background) before a blank stretch of `gap` columns.
 /// The gap keeps the time column out: a date there ("2025-12-05") reaches left of `x1`.
@@ -825,20 +864,35 @@ where
                 ),
                 None => (0, cropped.height.min((34.0 * scale).round() as usize)),
             };
-            if let Ok(band) = cropped.crop(0, band_top, band_w, band_bottom.max(band_top + 1)) {
-                let band_lines: Vec<OcrLine> = recognize(&band.scale(3))
+            // The band as dark text on plain white with a margin: a hovered or selected row has
+            // a gray background, and OCR found nothing in "조준우" on it. Windows OCR is also
+            // sensitive to the text size, so try a few.
+            let bx = bg_x.min(frame.width - 1);
+            let band = text_on_white(
+                &cropped,
+                (0, band_w),
+                (band_top, band_bottom.max(band_top + 1).min(cropped.height)),
+                |y| frame.pixel(bx, (top + y).min(frame.height - 1)),
+                (8.0 * scale).round() as usize,
+            );
+            for factor in [3usize, 4, 2] {
+                let f = factor as f64;
+                let band_lines: Vec<OcrLine> = recognize(&band.scale(factor))
                     .into_iter()
                     .filter(|l| {
                         !l.text.trim().is_empty()
-                            && (!ink_lines.is_empty() || l.y / 3.0 <= name_limit)
+                            && (!ink_lines.is_empty() || l.y / f <= name_limit)
                     })
                     .collect();
                 let mut refs: Vec<&OcrLine> = band_lines.iter().collect();
                 if let Some(first_y) = refs.iter().map(|l| l.y).min_by(|a, b| a.total_cmp(b)) {
-                    refs.retain(|l| l.y < first_y + 3.0 * 8.0 * scale);
+                    refs.retain(|l| l.y < first_y + f * 8.0 * scale);
                 }
                 refs.sort_by(by_x);
                 name = join(&refs, " ");
+                if !name.is_empty() {
+                    break;
+                }
             }
         }
         let preview_lines: Vec<&str> = preview_lines.iter().map(|l| l.text.as_str()).collect();

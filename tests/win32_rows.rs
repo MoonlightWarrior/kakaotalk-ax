@@ -225,16 +225,19 @@ fn a_row_without_a_name_line_reads_the_name_band_alone_and_is_never_dropped() {
                 // Row 0: the row crop finds only the short preview, below the name area …
                 1 => vec![OcrLine { text: "굿".into(), x: 4.0, y: 80.0, width: 20.0, height: 20.0 }],
                 // … and the name band read alone (at 3x) finds the name.
-                2 => vec![OcrLine { text: "원대한".into(), x: 6.0, y: 45.0, width: 90.0, height: 30.0 }],
+                2 => vec![OcrLine { text: "원대한".into(), x: 30.0, y: 69.0, width: 90.0, height: 30.0 }],
                 // Row 1: nothing either way.
                 _ => vec![],
             }
         },
         96,
     );
-    assert_eq!(calls.len(), 4);
-    // The band stops left of the time column (325 - 14 - 55 = 256) and below the name line.
-    assert_eq!(calls[1], ((256 - 78) * 3, 34 * 3));
+    // Row 0: the row, then the band once. Row 1: the row, then the band at three sizes.
+    assert_eq!(calls.len(), 6);
+    // The band stops left of the time column (325 - 14 - 55 = 256) and below the name line,
+    // inside an 8 px white margin.
+    assert_eq!(calls[1], ((256 - 78 + 16) * 3, (34 + 16) * 3));
+    assert_eq!(calls[4], ((256 - 78 + 16) * 4, (34 + 16) * 4));
     assert_eq!(items.iter().map(|i| i.row_index).collect::<Vec<_>>(), vec![0, 1]);
     assert_eq!(items[0].name, "원대한");
     assert_eq!(items[0].preview.as_deref(), Some("굿"));
@@ -343,7 +346,7 @@ fn the_name_is_the_first_pixel_line_wherever_it_sits() {
     assert_eq!(items[0].name, "이강훈");
     assert_eq!(items[0].preview, None);
     assert_eq!(calls.len(), 3, "row 0 needed no second look");
-    assert_eq!(calls[2], (120 * 3, (47 - 22) * 3));
+    assert_eq!(calls[2], ((120 + 16) * 3, (47 - 22 + 16) * 3));
     assert_eq!(items[1].name, "원대한");
 }
 
@@ -455,6 +458,38 @@ fn ocr_sees_only_the_text_part_of_a_wide_row() {
     let picture = make_frame(2493, 70, &rects);
     let mut crops = Vec::new();
     room_items(&picture, |crop| { crops.push((crop.width, crop.height)); Vec::new() }, 96);
-    // The row: 240 px of text column at 2x. Then the name line alone: 120 px at 3x.
-    assert_eq!(crops, vec![(240 * 2, 140), (120 * 3, (13 + 12) * 3)]);
+    // The row: 240 px of text column at 2x. Then the name line alone (120 px, in an 8 px
+    // margin) at 3x, 4x and 2x.
+    assert_eq!(
+        crops,
+        vec![(240 * 2, 140), (136 * 3, 41 * 3), (136 * 4, 41 * 4), (136 * 2, 41 * 2)]
+    );
+}
+
+#[test]
+fn the_name_reread_is_drawn_dark_on_white_even_for_a_hovered_row() {
+    // 12/07 on a real PC: the hovered (gray) row was the one name OCR still could not read.
+    let mut rects = vec![(0, 0, 325, 70, (237, 237, 237)), (20, 9, 69, 61, (0, 0, 0))];
+    rects.extend(syllables(16, &[0, 1, 2]));
+    let picture = make_frame(325, 70, &rects);
+    let mut bands = Vec::new();
+    let items = room_items(
+        &picture,
+        |crop| {
+            bands.push(crop.clone());
+            if bands.len() == 3 {
+                vec![OcrLine { text: "조준우".into(), x: 40.0, y: 40.0, width: 150.0, height: 52.0 }]
+            } else {
+                Vec::new()
+            }
+        },
+        96,
+    );
+    assert_eq!(items[0].name, "조준우");
+    assert_eq!(bands.len(), 3, "the row, the band at 3x, the band at 4x");
+    let band = &bands[1];
+    assert_eq!(band.pixel(0, 0), (255, 255, 255));                 // margin
+    assert_eq!(band.pixel(8 * 3 + 40 * 3, 8 * 3 + 3), (255, 255, 255)); // hover gray became white
+    let (b, g, r) = band.pixel(8 * 3 + 2 * 3 + 1, 8 * 3 + 6 * 3 + 1);  // on the first stroke
+    assert!(b < 40 && b == g && g == r);
 }
