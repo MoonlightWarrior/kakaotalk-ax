@@ -256,12 +256,12 @@ impl RoomItem {
     }
 }
 
-/// Length of a `rowHash`: a 64-bit avatar signature and a 128-bit name signature, in hex.
-pub const ROW_HASH_HEX_LEN: usize = 48;
+/// Length of a `rowHash`: a 64-bit avatar signature and a 192-bit name signature, in hex.
+pub const ROW_HASH_HEX_LEN: usize = 64;
 /// Bits a row's avatar / name signature may differ by and still count as the same row.
 /// Same-row noise (hover or selection tint, rounding) stays far below these; another room in
 /// the slot differs by far more, unless both avatar and name look alike.
-const ROW_HASH_AVATAR_TOLERANCE: u32 = 8;
+const ROW_HASH_AVATAR_TOLERANCE: u32 = 6;
 const ROW_HASH_NAME_TOLERANCE: u32 = 8;
 
 fn luma(p: (u8, u8, u8)) -> u64 {
@@ -277,9 +277,10 @@ fn ink(p: (u8, u8, u8), bg: (u8, u8, u8)) -> u64 {
     (d as u64).saturating_sub(6)
 }
 
-/// Difference-hash bits of a `cols+1` x `rows` grid of cell sums over `[x0,x1) x [y0,y1)`:
-/// bit = the cell is clearly denser than its right neighbour. Cell sums of a row tinted by hover
-/// scale together, and the comparison is by ratio, so the tint leaves the bits alone.
+/// Difference-hash bits of a `cols+1` x `rows` grid of cell means over `[x0,x1) x [y0,y1)`:
+/// bit = the cell is clearly denser than its right neighbour. Means, not sums: integer cell
+/// edges make neighbouring cells a pixel wider or narrower. A hover tint scales a row's ink
+/// together, and the comparison is by ratio, so the tint leaves the bits alone.
 fn dhash_bits<F>(
     frame: &Frame,
     (x0, x1): (usize, usize),
@@ -299,7 +300,7 @@ where
     for r in 0..rows {
         let cy0 = y0 + height * r / rows;
         let cy1 = y0 + height * (r + 1) / rows;
-        let mut sums = Vec::with_capacity(cells_x);
+        let mut means = Vec::with_capacity(cells_x);
         for c in 0..cells_x {
             let cx0 = x0 + width * c / cells_x;
             let cx1 = x0 + width * (c + 1) / cells_x;
@@ -311,15 +312,59 @@ where
                     count += 1;
                 }
             }
-            sums.push((sum, count));
+            // x16 keeps fractions of a level.
+            means.push(if count == 0 { 0 } else { sum * 16 / count });
         }
         for c in 0..cols {
-            let (left, n) = sums[c];
-            let (right, _) = sums[c + 1];
-            bits.push(left > right + right / 16 + n * 2);
+            let (left, right) = (means[c], means[c + 1]);
+            bits.push(left > right + right / 16 + 32);
         }
     }
     bits
+}
+
+/// The text lines of one room row, found from pixels rather than from OCR: runs of pixel rows
+/// in `[x0, x1)` (left of the time column) that hold ink against the row's own background,
+/// as `(top, bottom)` frame rows. The first is the room name; any below are the preview. Where
+/// the name sits depends on the row (it is lower without a preview line), so this, not a fixed
+/// offset, decides which OCR text is the name.
+pub fn text_lines(
+    frame: &Frame,
+    top: usize,
+    bottom: usize,
+    (x0, x1): (usize, usize),
+    bg_x: usize,
+    scale: f64,
+) -> Vec<(usize, usize)> {
+    if frame.width == 0 {
+        return Vec::new();
+    }
+    let bx = bg_x.min(frame.width - 1);
+    let gap = ((3.0 * scale).round() as usize).max(2);
+    let min_height = ((3.0 * scale).round() as usize).max(2);
+    let mut lines: Vec<(usize, usize)> = Vec::new();
+    let mut run: Option<(usize, usize)> = None;
+    for y in top..bottom.min(frame.height) {
+        let bg = frame.pixel(bx, y);
+        let inked = (x0..x1.min(frame.width))
+            .filter(|&x| ink(frame.pixel(x, y), bg) > 48)
+            .take(2)
+            .count();
+        if inked < 2 {
+            continue;
+        }
+        run = Some(match run {
+            Some((start, end)) if y - end <= gap => (start, y + 1),
+            Some(done) => {
+                lines.push(done);
+                (y, y + 1)
+            }
+            None => (y, y + 1),
+        });
+    }
+    lines.extend(run);
+    lines.retain(|&(start, end)| end - start >= min_height);
+    lines
 }
 
 fn bits_hex(bits: &[bool]) -> String {
@@ -332,15 +377,15 @@ fn bits_hex(bits: &[bool]) -> String {
 }
 
 /// A signature of one room row, from the pixels that identify the room: the avatar and the name
-/// line left of the time column. The preview, time and unread badge are left out, so a new
-/// message in the same room keeps it, while another room sliding into the slot changes it.
-/// Name pixels are measured against the row's own background (sampled at `bg_x` on each line),
-/// so a hover or selection tint does not change them. Compare signatures with
-/// `row_hash_matches`, never with `==`: antialiased edges can flip a bit or two.
+/// line (`name_center`, from `text_lines`) left of the time column. The preview, time and unread
+/// badge are left out, so a new message in the same room keeps it, while another room sliding
+/// into the slot changes it. Name pixels are measured against the row's own background
+/// (sampled at `bg_x` on each line), so a hover or selection tint does not change them.
+/// Compare signatures with `row_hash_matches`, never with `==`: antialiased edges can flip a bit.
 pub fn row_fingerprint(
     frame: &Frame,
-    top: usize,
     midpoint: usize,
+    name_center: usize,
     avatar_x: (usize, usize),
     name_x: (usize, usize),
     bg_x: usize,
@@ -367,11 +412,12 @@ pub fn row_fingerprint(
     );
 
     let (name_left, name_right) = name_x;
+    let name_half = px(9.0).max(4);
     let name = dhash_bits(
         frame,
-        (name_left, name_left + 33 * px(5.0).max(1)),
-        (top + px(4.0), top + px(33.0)),
-        32,
+        (name_left, name_left + 49 * px(3.0).max(1)),
+        (name_center.saturating_sub(name_half), name_center + name_half),
+        48,
         4,
         name_right,
         |x, y| ink(frame.pixel(x, y), frame.pixel(bx, y)),
@@ -381,14 +427,12 @@ pub fn row_fingerprint(
     out
 }
 
-fn parse_row_hash(h: &str) -> Option<(u64, u128)> {
+fn parse_row_hash(h: &str) -> Option<(u64, [u64; 3])> {
     if h.len() != ROW_HASH_HEX_LEN || !h.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
-    Some((
-        u64::from_str_radix(&h[..16], 16).ok()?,
-        u128::from_str_radix(&h[16..], 16).ok()?,
-    ))
+    let word = |i: usize| u64::from_str_radix(&h[i * 16..(i + 1) * 16], 16).ok();
+    Some((word(0)?, [word(1)?, word(2)?, word(3)?]))
 }
 
 /// Whether `rowHash` has the shape `row_fingerprint` produces.
@@ -400,8 +444,8 @@ pub fn row_hash_is_valid(h: &str) -> bool {
 pub fn row_hash_matches(expected: &str, actual: &str) -> bool {
     match (parse_row_hash(expected), parse_row_hash(actual)) {
         (Some((ea, en)), Some((aa, an))) => {
-            (ea ^ aa).count_ones() <= ROW_HASH_AVATAR_TOLERANCE
-                && (en ^ an).count_ones() <= ROW_HASH_NAME_TOLERANCE
+            let name_diff: u32 = en.iter().zip(an.iter()).map(|(a, b)| (a ^ b).count_ones()).sum();
+            (ea ^ aa).count_ones() <= ROW_HASH_AVATAR_TOLERANCE && name_diff <= ROW_HASH_NAME_TOLERANCE
         }
         _ => false,
     }
@@ -535,54 +579,116 @@ where
         lines.sort_by(|a, b| {
             a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x))
         });
-        let name_band_bottom = bottom.min(top + (34.0 * scale).round() as usize);
+        let by_position = |a: &&OcrLine, b: &&OcrLine| a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x));
+        let by_x = |a: &&OcrLine, b: &&OcrLine| a.x.total_cmp(&b.x);
+        let join = |ls: &[&OcrLine], sep: &str| -> String {
+            ls.iter()
+                .map(|l| l.text.trim())
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join(sep)
+        };
+
+        // The row's text lines from pixels, relative to the row top: the first is the name.
+        let ink_lines: Vec<(f64, f64)> =
+            text_lines(frame, top, bottom, (text_left, text_right_px), bg_x, scale)
+                .into_iter()
+                .map(|(a, b)| ((a - top) as f64, (b - top) as f64))
+                .collect();
+        let name_center = match ink_lines.first() {
+            Some(&(a, b)) => top + ((a + b) / 2.0) as usize,
+            None => top + (24.0 * scale).round() as usize,
+        };
         let row_hash = row_fingerprint(
             frame,
-            top,
             midpoint,
+            name_center,
             (anchor_left, anchor_right),
             (text_left, text_right_px),
             bg_x,
             scale,
         );
 
-        let (name, preview_lines): (String, Vec<&str>) =
-            if !lines.is_empty() && lines[0].y <= name_limit {
-                let rest = lines[1..]
-                    .iter()
-                    .filter(|l| l.y >= lines[0].y + 10.0 * scale)
-                    .map(|l| l.text.as_str())
-                    .collect();
-                (lines[0].text.clone(), rest)
+        let (mut name_lines, mut preview_lines): (Vec<&OcrLine>, Vec<&OcrLine>) =
+            if ink_lines.is_empty() {
+                // Nothing drawn left of the time column (or a capture we cannot read): the
+                // fixed rule, a top line high enough to be the name.
+                match lines.first() {
+                    Some(first) if first.y <= name_limit => (
+                        vec![first],
+                        lines[1..].iter().filter(|l| l.y >= first.y + 10.0 * scale).collect(),
+                    ),
+                    _ => (Vec::new(), lines.iter().collect()),
+                }
             } else {
-                // No name line in the row crop. Windows OCR sometimes drops the whole top line
-                // when the row's text is short (a preview like "굿" or "ㅋㅋㅋ"), so read the name
-                // band alone, narrower and larger. Whatever it finds, the row stays listed.
-                // Keep the band left of the time column, or a time like "오후 3:12" could be
-                // read as the name.
-                let band_w = cropped
-                    .width
-                    .min(text_right_px.saturating_sub(text_left))
-                    .max(1);
-                let band_h = cropped.height.min(name_band_bottom.saturating_sub(top)).max(1);
-                let name = match cropped.crop(0, 0, band_w, band_h) {
-                    Ok(band) => {
-                        let mut band_lines: Vec<OcrLine> = recognize(&band.scale(3))
-                            .into_iter()
-                            .filter(|l| !l.text.trim().is_empty() && l.y / 3.0 <= name_limit)
-                            .collect();
-                        band_lines.sort_by(|a, b| {
-                            a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x))
-                        });
-                        band_lines
-                            .first()
-                            .map(|l| l.text.trim().to_string())
-                            .unwrap_or_default()
+                // Each OCR line belongs to the pixel line its middle is nearest to.
+                let distance = |(a, b): (f64, f64), c: f64| {
+                    if c < a {
+                        a - c
+                    } else if c > b {
+                        c - b
+                    } else {
+                        0.0
                     }
-                    Err(_) => String::new(),
                 };
-                (name, lines.iter().map(|l| l.text.as_str()).collect())
+                let nearest = |l: &OcrLine| -> usize {
+                    let c = l.y + l.height / 2.0;
+                    ink_lines
+                        .iter()
+                        .enumerate()
+                        .min_by(|x, y| distance(*x.1, c).total_cmp(&distance(*y.1, c)))
+                        .map(|(i, _)| i)
+                        .unwrap_or(0)
+                };
+                lines.iter().partition(|l| nearest(l) == 0)
             };
+        // Two OCR lines on the name's pixel line, one well below the other: the pixel lines ran
+        // together, and the lower one is the preview.
+        if let Some(first_y) = name_lines.iter().map(|l| l.y).min_by(|a, b| a.total_cmp(b)) {
+            let (keep, below): (Vec<&OcrLine>, Vec<&OcrLine>) = name_lines
+                .into_iter()
+                .partition(|l| l.y < first_y + 8.0 * scale);
+            name_lines = keep;
+            preview_lines.extend(below);
+        }
+        name_lines.sort_by(by_x);
+        preview_lines.sort_by(by_position);
+        let mut name = join(&name_lines, " ");
+
+        if name.is_empty() {
+            // No OCR text on the name line. Windows OCR sometimes drops it when the row's text
+            // is short (a preview like "굿" or "ㅋㅋㅋ"), so read the name line alone, cropped
+            // to its pixels and enlarged. Whatever it finds, the row stays listed. The band
+            // stops left of the time column, or a time like "오후 3:12" could be read as the name.
+            let band_w = cropped
+                .width
+                .min(text_right_px.saturating_sub(text_left))
+                .max(1);
+            let pad = (3.0 * scale).round();
+            let (band_top, band_bottom) = match ink_lines.first() {
+                Some(&(a, b)) => (
+                    (a - pad).max(0.0) as usize,
+                    ((b + pad) as usize).min(cropped.height),
+                ),
+                None => (0, cropped.height.min((34.0 * scale).round() as usize)),
+            };
+            if let Ok(band) = cropped.crop(0, band_top, band_w, band_bottom.max(band_top + 1)) {
+                let band_lines: Vec<OcrLine> = recognize(&band.scale(3))
+                    .into_iter()
+                    .filter(|l| {
+                        !l.text.trim().is_empty()
+                            && (!ink_lines.is_empty() || l.y / 3.0 <= name_limit)
+                    })
+                    .collect();
+                let mut refs: Vec<&OcrLine> = band_lines.iter().collect();
+                if let Some(first_y) = refs.iter().map(|l| l.y).min_by(|a, b| a.total_cmp(b)) {
+                    refs.retain(|l| l.y < first_y + 3.0 * 8.0 * scale);
+                }
+                refs.sort_by(by_x);
+                name = join(&refs, " ");
+            }
+        }
+        let preview_lines: Vec<&str> = preview_lines.iter().map(|l| l.text.as_str()).collect();
         let name = strip_self_prefix(name, is_self);
         let preview = if preview_lines.is_empty() {
             None

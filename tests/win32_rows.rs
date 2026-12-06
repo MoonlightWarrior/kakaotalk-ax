@@ -6,7 +6,7 @@ use kakaotalk_ax::win32_attachment::{
 use kakaotalk_ax::win32_image::Frame;
 use kakaotalk_ax::win32_rows::{
     badge_present, blank_chat, room_items, row_hash_is_valid, row_hash_matches,
-    self_badge_present, transcript_rows, OcrLine,
+    self_badge_present, text_lines, transcript_rows, OcrLine,
 };
 use serde_json::Value;
 
@@ -294,5 +294,100 @@ fn row_hash_survives_a_hover_tint_and_a_move_but_not_another_room() {
         assert!(!row_hash_matches(&base, &other), "{base} vs {other}");
     }
     assert!(!row_hash_matches(&base, "zz"));
-    assert!(!row_hash_is_valid(&base[..47]));
+    assert!(!row_hash_is_valid(&base[..63]));
+}
+
+/// Three 12x13 "syllables" at x 80.., drawn from stroke patterns, for name lines at row `y`.
+fn syllables(y: usize, picks: &[usize]) -> Vec<Rect> {
+    let glyphs: [&[(usize, usize, usize, usize)]; 5] = [
+        &[(0, 0, 12, 2), (5, 2, 7, 13)],
+        &[(0, 0, 12, 2), (0, 0, 2, 13), (10, 0, 12, 13), (0, 11, 12, 13)],
+        &[(2, 0, 4, 13), (8, 0, 10, 13)],
+        &[(0, 0, 12, 2), (0, 5, 12, 7), (0, 11, 12, 13)],
+        &[(0, 0, 4, 4), (4, 4, 8, 8), (8, 8, 12, 13)],
+    ];
+    let mut rects = Vec::new();
+    for (i, &g) in picks.iter().enumerate() {
+        let left = 80 + i * 14;
+        for &(l, t, r, b) in glyphs[g] {
+            rects.push((left + l, y + t, left + r, y + b, (30, 30, 30)));
+        }
+    }
+    rects
+}
+
+#[test]
+fn the_name_is_the_first_pixel_line_wherever_it_sits() {
+    // 12/07 on a real PC: a row without a preview line draws its name lower; OCR put "이강훈"
+    // below the fixed name cutoff, so it came back as the preview with no name.
+    let mut rects = vec![(20, 9, 69, 61, (0, 0, 0)), (20, 79, 69, 131, (0, 0, 0))];
+    rects.extend(syllables(28, &[0, 1, 2]));      // row 0: name only, low
+    rects.extend(syllables(70 + 28, &[3, 2, 4])); // row 1: name only, low; OCR finds nothing
+    let picture = make_frame(325, 140, &rects);
+    assert_eq!(text_lines(&picture, 0, 70, (78, 256), 5, 1.0), vec![(28, 41)]);
+    let mut calls = Vec::new();
+    let items = room_items(
+        &picture,
+        |crop| {
+            calls.push((crop.width, crop.height));
+            match calls.len() {
+                1 => vec![OcrLine { text: "이강훈".into(), x: 4.0, y: 62.0, width: 80.0, height: 24.0 }],
+                2 => vec![],
+                // Row 1's name line alone: rows 25..44 of the row, at 3x.
+                3 => vec![OcrLine { text: "원대한".into(), x: 6.0, y: 9.0, width: 120.0, height: 39.0 }],
+                _ => vec![],
+            }
+        },
+        96,
+    );
+    assert_eq!(items[0].name, "이강훈");
+    assert_eq!(items[0].preview, None);
+    assert_eq!(calls.len(), 3, "row 0 needed no second look");
+    assert_eq!(calls[2], ((256 - 78) * 3, (44 - 25) * 3));
+    assert_eq!(items[1].name, "원대한");
+}
+
+#[test]
+fn name_and_preview_split_on_the_pixel_lines() {
+    let mut rects = vec![(20, 9, 69, 61, (0, 0, 0))];
+    rects.extend(syllables(16, &[0, 1, 2]));
+    rects.push((80, 38, 120, 49, (120, 120, 120))); // a gray preview line
+    let picture = make_frame(325, 70, &rects);
+    assert_eq!(text_lines(&picture, 0, 70, (78, 256), 5, 1.0), vec![(16, 29), (38, 49)]);
+    let items = room_items(
+        &picture,
+        |_| {
+            vec![
+                OcrLine { text: "방".into(), x: 4.0, y: 32.0, width: 30.0, height: 26.0 },
+                OcrLine { text: "이름 3".into(), x: 40.0, y: 33.0, width: 40.0, height: 26.0 },
+                OcrLine { text: "굿".into(), x: 4.0, y: 76.0, width: 20.0, height: 22.0 },
+            ]
+        },
+        96,
+    );
+    assert_eq!(items[0].name, "방 이름 3");
+    assert_eq!(items[0].preview.as_deref(), Some("굿"));
+}
+
+#[test]
+fn row_hash_tells_apart_default_avatar_rooms_with_same_length_names() {
+    // Rows 13 and 14 on the real PC: the default avatar and a three-syllable name each.
+    let hash = |picks: &[usize], tint: Option<(u8, u8, u8)>| -> String {
+        let mut rects = Vec::new();
+        if let Some(t) = tint {
+            rects.push((0, 0, 325, 70, t));
+        }
+        rects.push((20, 9, 69, 61, (160, 170, 180)));
+        rects.push((36, 18, 54, 36, (200, 210, 220)));
+        rects.push((28, 40, 62, 61, (200, 210, 220)));
+        rects.extend(syllables(28, picks));
+        let frame = make_frame(325, 70, &rects);
+        room_items(&frame, |_| Vec::new(), 96)[0].row_hash.clone()
+    };
+    let a = hash(&[0, 1, 2], None);
+    assert!(row_hash_matches(&a, &hash(&[0, 1, 2], Some((236, 236, 236)))));
+    for other in [[3, 2, 4], [0, 1, 4], [1, 0, 2]] {
+        let b = hash(&other, None);
+        assert!(!row_hash_matches(&a, &b), "{a} vs {b} ({other:?})");
+    }
 }
