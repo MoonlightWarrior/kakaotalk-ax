@@ -5,8 +5,10 @@ use kakaotalk_ax::win32_attachment::{
 };
 use kakaotalk_ax::win32_image::Frame;
 use kakaotalk_ax::win32_rows::{
-    badge_present, blank_chat, room_items, self_badge_present, transcript_rows, OcrLine,
+    badge_present, blank_chat, room_items, row_hash_is_valid, row_hash_matches,
+    self_badge_present, transcript_rows, OcrLine,
 };
+use serde_json::Value;
 
 fn make_frame(width: usize, height: usize, rects: &[(usize, usize, usize, usize, (u8, u8, u8))]) -> Frame {
     let mut data = Vec::with_capacity(width * height * 4);
@@ -207,4 +209,90 @@ fn self_badge_detected_and_masked_before_ocr_without_false_positives() {
     assert_eq!(items[0].preview.as_deref(), Some("테스트 미리보기"));
     assert_eq!(items[1].name, "0 일반방");
     assert_eq!(items[1].is_self, None);
+}
+
+#[test]
+fn a_row_without_a_name_line_reads_the_name_band_alone_and_is_never_dropped() {
+    // 12/07 on a real PC: rows whose preview was "굿", "Wow" or "ㅋㅋㅋ" vanished from rooms,
+    // leaving gaps in rowIndex, because OCR of the row crop returned no name line.
+    let picture = make_frame(325, 140, &[(20, 9, 69, 61, (0, 0, 0)), (20, 79, 69, 131, (0, 0, 0))]);
+    let mut calls = Vec::new();
+    let items = room_items(
+        &picture,
+        |crop| {
+            calls.push((crop.width, crop.height));
+            match calls.len() {
+                // Row 0: the row crop finds only the short preview, below the name area …
+                1 => vec![OcrLine { text: "굿".into(), x: 4.0, y: 80.0, width: 20.0, height: 20.0 }],
+                // … and the name band read alone (at 3x) finds the name.
+                2 => vec![OcrLine { text: "원대한".into(), x: 6.0, y: 45.0, width: 90.0, height: 30.0 }],
+                // Row 1: nothing either way.
+                _ => vec![],
+            }
+        },
+        96,
+    );
+    assert_eq!(calls.len(), 4);
+    // The band stops left of the time column (325 - 14 - 55 = 256) and below the name line.
+    assert_eq!(calls[1], ((256 - 78) * 3, 34 * 3));
+    assert_eq!(items.iter().map(|i| i.row_index).collect::<Vec<_>>(), vec![0, 1]);
+    assert_eq!(items[0].name, "원대한");
+    assert_eq!(items[0].preview.as_deref(), Some("굿"));
+    // A row OCR cannot name is still listed, with a null name and its fingerprint.
+    assert_eq!(items[1].name, "");
+    let public = items[1].to_public_json();
+    assert_eq!(public["name"], Value::Null);
+    assert_eq!(public["rowIndex"], 1);
+    assert!(row_hash_is_valid(public["rowHash"].as_str().unwrap()));
+}
+
+type Rect = (usize, usize, usize, usize, (u8, u8, u8));
+
+/// One room row whose top is at `y`: optional hover tint, a patterned avatar, name strokes.
+fn one_row(y: usize, tint: Option<(u8, u8, u8)>, avatar: &[Rect], strokes: &[(usize, usize)]) -> Vec<Rect> {
+    let mut rects = Vec::new();
+    if let Some(t) = tint {
+        rects.push((0, y, 325, y + 70, t));
+    }
+    rects.push((20, y + 9, 69, y + 61, (40, 60, 90)));
+    for &(l, t, r, b, c) in avatar {
+        rects.push((l, y + t, r, y + b, c));
+    }
+    for &(l, r) in strokes {
+        rects.push((l, y + 16, r, y + 29, (30, 30, 30)));
+    }
+    rects
+}
+
+#[test]
+fn row_hash_survives_a_hover_tint_and_a_move_but_not_another_room() {
+    let light = (230, 230, 230);
+    let photo_a: Vec<Rect> = [24, 33, 42, 51].iter().map(|&x| (x, 9, x + 4, 61, light)).collect();
+    let photo_b: Vec<Rect> = [14, 23, 32, 41, 50].iter().map(|&y| (20, y, 69, y + 4, light)).collect();
+    let name_a = [(80, 86), (89, 91), (95, 104), (110, 113), (117, 128)];
+    let name_b = [(80, 83), (87, 97), (101, 104), (108, 120), (124, 126)];
+    let hash = |rows: Vec<Vec<Rect>>, index: usize| -> String {
+        let frame = make_frame(325, 140, &rows.concat());
+        let items = room_items(&frame, |_| Vec::new(), 96);
+        assert_eq!(items.len(), 2);
+        items[index].row_hash.clone()
+    };
+    let base = hash(vec![one_row(0, None, &photo_a, &name_a), one_row(70, None, &photo_b, &name_b)], 0);
+    assert!(row_hash_is_valid(&base));
+    // Hovered or selected: the whole row is tinted.
+    let tinted = hash(
+        vec![one_row(0, Some((236, 236, 236)), &photo_a, &name_a), one_row(70, None, &photo_b, &name_b)],
+        0,
+    );
+    assert!(row_hash_matches(&base, &tinted));
+    // The same room one slot lower (a new message moved another room above it).
+    let moved = hash(vec![one_row(0, None, &photo_b, &name_b), one_row(70, None, &photo_a, &name_a)], 1);
+    assert!(row_hash_matches(&base, &moved));
+    // Another room in the slot: other avatar and name, other name, or other avatar.
+    for (avatar, name) in [(&photo_b, &name_b), (&photo_a, &name_b), (&photo_b, &name_a)] {
+        let other = hash(vec![one_row(0, None, avatar, name), one_row(70, None, &photo_b, &name_b)], 0);
+        assert!(!row_hash_matches(&base, &other), "{base} vs {other}");
+    }
+    assert!(!row_hash_matches(&base, "zz"));
+    assert!(!row_hash_is_valid(&base[..47]));
 }

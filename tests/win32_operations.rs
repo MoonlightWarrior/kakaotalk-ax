@@ -1370,11 +1370,16 @@ fn open_by_row_index_opens_a_group_room_whose_ocr_name_carries_its_member_count(
     let item = rooms["items"][0].clone();
     assert_eq!(item["name"], "OT-Topic5 6");
     let row = item["rowIndex"].as_i64().unwrap();
+    let hash = item["rowHash"].as_str().unwrap().to_string();
     // A list that moved is refused before any click.
-    assert_eq!(win.open_room_row("다른 방", row).unwrap()["reason"], "room_row_changed");
-    assert_eq!(win.open_room_row("OT-Topic5 6", row + 1).unwrap()["reason"], "room_row_changed");
+    assert_eq!(win.open_room_row("다른 방", row, None).unwrap()["reason"], "room_row_changed");
+    assert_eq!(
+        win.open_room_row("OT-Topic5 6", row, Some(&flip_name_bits(&hash))).unwrap()["reason"],
+        "room_row_changed"
+    );
+    assert_eq!(win.open_room_row("OT-Topic5 6", row + 1, None).unwrap()["reason"], "room_row_changed");
     assert!(api.st.lock().unwrap().root_windows.get(&40).is_none());
-    let opened = win.open_room_row("OT-Topic5 6", row).unwrap();
+    let opened = win.open_room_row("OT-Topic5 6", row, None).unwrap();
     assert_eq!(opened["status"], "ok");
     assert_eq!(opened["windowTitle"], "OT-Topic5");     // the real title, for read/close
     assert_eq!(opened["requestedTitle"], "OT-Topic5 6");
@@ -1385,6 +1390,43 @@ fn open_by_row_index_opens_a_group_room_whose_ocr_name_carries_its_member_count(
         .filter(|w| w["windowTitle"] == "OT-Topic5").count(), 1);
 }
 
+
+/// A rowHash of another room: same avatar signature, every name bit inverted.
+fn flip_name_bits(hash: &str) -> String {
+    let (avatar, name) = hash.split_at(16);
+    let flipped: String = name
+        .chars()
+        .map(|c| char::from_digit(15 - c.to_digit(16).unwrap(), 16).unwrap())
+        .collect();
+    format!("{avatar}{flipped}")
+}
+
+#[test]
+fn a_row_whose_name_ocr_fails_is_listed_and_opens_by_its_row_hash() {
+    let (api, _clip, ocr, win, _dir) = setup();
+    one_group_room(&api, &ocr);
+    // Windows OCR reads nothing in the row (short-preview rows did this on a real PC).
+    ocr.lines.lock().unwrap().clear();
+    let rooms = win.rooms("", false, 300, None).unwrap();
+    let item = rooms["items"][0].clone();
+    assert_eq!(item["rowIndex"], 0);
+    assert!(item["name"].is_null());
+    let hash = item["rowHash"].as_str().unwrap().to_string();
+    // A name query cannot match a row without a name.
+    assert!(win.rooms("OT", false, 300, None).unwrap()["items"].as_array().unwrap().is_empty());
+    // Without a fingerprint the row cannot be checked, so nothing is clicked.
+    assert!(win.open_room_row("", 0, None).is_err());
+    assert!(win.open_room_row("", 0, Some("not-a-hash")).is_err());
+    assert_eq!(win.open_room_row("OT-Topic5 6", 0, None).unwrap()["reason"], "room_row_hash_required");
+    assert_eq!(win.open_room_row("", 0, Some(&flip_name_bits(&hash))).unwrap()["reason"], "room_row_changed");
+    assert_eq!(win.open_room_row("", 1, Some(&hash)).unwrap()["reason"], "room_row_changed");
+    assert!(api.st.lock().unwrap().root_windows.get(&40).is_none());
+    let opened = win.open_room_row("", 0, Some(&hash)).unwrap();
+    assert_eq!(opened["status"], "ok");
+    assert_eq!(opened["windowTitle"], "OT-Topic5");
+    assert_eq!(opened["rowHash"], hash);
+    assert_eq!(api.control_text(11501).unwrap(), "");
+}
 
 /// The room list of the row-open test: one group room whose OCR'd name carries its member count.
 fn one_group_room(api: &Desktop, ocr: &MockOcr) {
@@ -1422,7 +1464,7 @@ fn a_main_window_in_the_tray_is_shown_without_focus_and_hidden_again() {
         assert_eq!(st.show_calls, vec![(10, 4), (10, 0)]); // SW_SHOWNOACTIVATE, then SW_HIDE
     }
     api.st.lock().unwrap().show_calls.clear();
-    let opened = win.open_room_row("OT-Topic5 6", 0).unwrap();
+    let opened = win.open_room_row("OT-Topic5 6", 0, None).unwrap();
     assert_eq!(opened["windowTitle"], "OT-Topic5");
     let st = api.st.lock().unwrap();
     assert!(st.hidden.contains(&10));
@@ -1440,7 +1482,7 @@ fn lock_mode_behind_the_tray_is_reported_as_lock_mode() {
         st.hidden.insert(10);                            // … and in the tray: its panels read as hidden
     }
     assert_eq!(win.rooms("", false, 300, None).unwrap()["reason"], "lock_mode_active");
-    assert_eq!(win.open_room_row("OT-Topic5 6", 0).unwrap()["reason"], "lock_mode_active");
+    assert_eq!(win.open_room_row("OT-Topic5 6", 0, None).unwrap()["reason"], "lock_mode_active");
     let st = api.st.lock().unwrap();
     assert!(st.hidden.contains(&10));                    // put back either way
     assert!(!st.root_windows.contains_key(&40));         // nothing was opened
@@ -1469,7 +1511,7 @@ fn a_chat_window_that_takes_a_while_to_build_is_waited_for() {
         st.hidden.insert(10);
         st.build_delay_polls = 90; // ~2.3 s of the 25 ms polling
     }
-    let opened = win.open_room_row("OT-Topic5 6", 0).unwrap();
+    let opened = win.open_room_row("OT-Topic5 6", 0, None).unwrap();
     assert_eq!(opened["status"], "ok");
     assert_eq!(opened["windowTitle"], "OT-Topic5");
     assert!(api.st.lock().unwrap().hidden.contains(&10)); // back in the tray
@@ -1506,7 +1548,7 @@ fn a_dialog_like_window_right_after_the_room_opens_is_waited_out() {
         st.build_delay_polls = 20;
         st.afterglow_polls = 15;
     }
-    let opened = win.open_room_row("OT-Topic5 6", 0).unwrap();
+    let opened = win.open_room_row("OT-Topic5 6", 0, None).unwrap();
     assert_eq!(opened["status"], "ok");
     assert_eq!(opened["windowTitle"], "OT-Topic5");
     assert!(api.st.lock().unwrap().hidden.contains(&10));

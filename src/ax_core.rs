@@ -39,10 +39,12 @@ pub trait KakaoBackend: Send + Sync {
     fn open_room(&self, window_title: &str, require_self: bool) -> Result<Value>;
     /// Opens the room at `row_index` of the currently visible room list, as `rooms` returned
     /// it, without the app's room search (Windows). `room_name` is that row's name exactly as
-    /// `rooms` reported it (OCR, possibly inexact); it is checked against the row right before
-    /// the click, so a list that moved is refused. The result's `windowTitle` is the real title.
-    fn open_room_row(&self, room_name: &str, row_index: i64) -> Result<Value> {
-        let _ = (room_name, row_index);
+    /// `rooms` reported it (OCR, possibly inexact; may be empty when `row_hash` is given) and
+    /// `row_hash` is that row's `rowHash`. Both are checked against the row right before the
+    /// click, so a list that moved is refused; a row whose name OCR failed (`name: null`) needs
+    /// `row_hash`. The result's `windowTitle` is the real title.
+    fn open_room_row(&self, room_name: &str, row_index: i64, row_hash: Option<&str>) -> Result<Value> {
+        let _ = (room_name, row_index, row_hash);
         Err(KaxError::blocked("room_row_open_unsupported"))
     }
     fn close_room(&self, window_title: &str) -> Result<Value>;
