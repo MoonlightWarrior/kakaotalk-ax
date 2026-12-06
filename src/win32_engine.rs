@@ -23,7 +23,9 @@ use crate::win32_api::{
 };
 use crate::win32_attachment::{viewport_key, PhotoLocator, PhotoLocatorHost};
 use crate::win32_clipboard::{ClipboardBackend, ForegroundGuard};
-use crate::win32_rows::{blank_chat, room_items, transcript_rows, RoomItem};
+use crate::win32_rows::{
+    blank_chat, room_items, row_hash_is_valid, row_hash_matches, transcript_rows, RoomItem,
+};
 
 pub const WIN32_SOURCE: &str = "windows_win32";
 pub const CLIPBOARD_SOURCE: &str = "windows_clipboard";
@@ -60,6 +62,39 @@ const SETTLE_SECS: f64 = 2.5;
 /// How long the row open waits for the new chat window: KakaoTalk builds it more slowly while
 /// its main window has just come out of the tray (1.5 s was too short on a real PC, 12/02).
 const ROW_OPEN_WAIT_SECS: f64 = 6.0;
+
+/// With `KAX_DEBUG_DIR` set, saves what a room-list read saw: the captured list (PNG) and,
+/// as JSON, the DPI, every OCR call in order (crop size and lines) and the rows it produced.
+/// For diagnosing OCR on one PC; off unless the variable is set, and failures are ignored.
+fn dump_room_list(frame: &crate::win32_image::Frame, dpi: u32, ocr_log: &[Value], items: &[RoomItem]) {
+    let Some(dir) = std::env::var_os("KAX_DEBUG_DIR") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    if let Ok(png) = frame.png() {
+        let _ = std::fs::write(dir.join(format!("rooms-{stamp}.png")), png);
+    }
+    let report = json!({
+        "dpi": dpi,
+        "frame": [frame.width, frame.height],
+        "ocr": ocr_log,
+        "items": items.iter().map(|i| {
+            let mut v = i.to_public_json();
+            v["point"] = json!([i.point.0, i.point.1]);
+            v
+        }).collect::<Vec<_>>(),
+    });
+    if let Ok(text) = serde_json::to_string_pretty(&report) {
+        let _ = std::fs::write(dir.join(format!("rooms-{stamp}.json")), text);
+    }
+}
 
 fn compact_ws(value: &str) -> String {
     value.chars().filter(|c| !c.is_whitespace()).collect()
@@ -540,10 +575,19 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> WindowsAx<A, C, O> {
         let dpi = self.api.get_dpi_for_window(hwnd);
         let dpi = if dpi == 0 { 96 } else { dpi };
         let mut ocr_err: Option<KaxError> = None;
+        let mut ocr_log: Vec<Value> = Vec::new();
         let items = room_items(
             &frame,
             |crop| match self.ocr.recognize("ko", crop) {
-                Ok(lines) => lines,
+                Ok(lines) => {
+                    ocr_log.push(json!({
+                        "crop": [crop.width, crop.height],
+                        "lines": lines.iter().map(|l| json!({
+                            "text": l.text, "x": l.x, "y": l.y, "width": l.width, "height": l.height,
+                        })).collect::<Vec<_>>(),
+                    }));
+                    lines
+                }
                 Err(e) => {
                     if ocr_err.is_none() {
                         ocr_err = Some(e);
@@ -553,6 +597,7 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> WindowsAx<A, C, O> {
             },
             dpi,
         );
+        dump_room_list(&frame, dpi, &ocr_log, &items);
         if let Some(err) = ocr_err {
             return Err(err);
         }
@@ -1702,8 +1747,24 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> KakaoBackend for Window
     /// Windows room names come from OCR: a group room reads as "이름 6" (its member count)
     /// and Hangul is sometimes misread, so `open_room`'s exact name match fails for them.
     /// This opens the row `rooms` returned by position instead and reports the real title.
-    fn open_room_row(&self, room_name: &str, row_index: i64) -> Result<Value> {
-        validate_win_text(validate_title(room_name)?)?;
+    /// The row is checked by its OCR'd name and, when given, its `rowHash`; a row whose name
+    /// OCR failed (`name: null` in `rooms`) can only be opened with its `rowHash`.
+    fn open_room_row(&self, room_name: &str, row_index: i64, row_hash: Option<&str>) -> Result<Value> {
+        if room_name.trim().is_empty() {
+            if row_hash.is_none() {
+                return Err(KaxError::validation(
+                    "window_title (the row's name) or row_hash (the row's rowHash) is required",
+                ));
+            }
+            validate_win_text(room_name)?;
+        } else {
+            validate_win_text(validate_title(room_name)?)?;
+        }
+        if let Some(h) = row_hash {
+            if !row_hash_is_valid(h) {
+                return Err(KaxError::validation("row_hash must be the rowHash that rooms returned"));
+            }
+        }
         validate_integer(row_index, "row_index", 0, 1000)?;
         self.run_desktop(WIN32_SOURCE, || {
             let (app, undo) = self.main_for_rooms()?;
@@ -1725,9 +1786,20 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> KakaoBackend for Window
                     controls.2
                 };
                 let key = compact_ws(room_name);
+                // The row at `row_index` must still carry the requested name (when the caller
+                // gave one and OCR read one) and the requested fingerprint (when given).
+                let matches = |r: &RoomItem| -> bool {
+                    let name_ok = if key.is_empty() || r.name.is_empty() {
+                        row_hash.is_some()
+                    } else {
+                        compact_ws(&r.name) == key
+                    };
+                    let hash_ok = row_hash.map_or(true, |h| row_hash_matches(h, &r.row_hash));
+                    name_ok && hash_ok
+                };
                 let pick = |rows: &[RoomItem]| -> Option<(i32, i32)> {
                     rows.iter()
-                        .find(|r| r.row_index as i64 == row_index && compact_ws(&r.name) == key)
+                        .find(|r| r.row_index as i64 == row_index && matches(r))
                         .map(|r| r.point)
                 };
                 let outcome: Result<Value> = (|| {
@@ -1735,7 +1807,16 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> KakaoBackend for Window
                         return Err(KaxError::blocked("room_list_not_visible"));
                     }
                     check_no_input(&allowed_ticks)?;
-                    let Some(point) = pick(&self.list_rows(listing)?) else {
+                    let rows = self.list_rows(listing)?;
+                    let Some(point) = pick(&rows) else {
+                        // An unnamed row cannot be checked by name: ask for its fingerprint
+                        // rather than reporting a list change that did not happen.
+                        let unnamed = rows
+                            .iter()
+                            .any(|r| r.row_index as i64 == row_index && r.name.is_empty());
+                        if unnamed && row_hash.is_none() {
+                            return Err(KaxError::blocked("room_row_hash_required"));
+                        }
                         return Err(KaxError::blocked("room_row_changed"));
                     };
                     let before: HashSet<usize> = self.chats(&app)?.into_iter().map(|c| c.hwnd).collect();
@@ -1775,6 +1856,9 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> KakaoBackend for Window
                     m.insert("windowTitle".to_string(), json!(opened.name));
                     m.insert("requestedTitle".to_string(), json!(room_name));
                     m.insert("rowIndex".to_string(), json!(row_index));
+                    if let Some(h) = row_hash {
+                        m.insert("rowHash".to_string(), json!(h));
+                    }
                     m.insert("alreadyOpen".to_string(), json!(false));
                     m.insert("roomSearchUsed".to_string(), json!(false));
                     Ok(response("ok", WIN32_SOURCE, m))

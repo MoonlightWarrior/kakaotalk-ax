@@ -229,25 +229,412 @@ pub fn self_badge_present(frame: &Frame, top: usize, bottom: usize, dpi: u32) ->
 #[derive(Debug, Clone)]
 pub struct RoomItem {
     pub row_index: usize,
+    /// OCR'd room name. Empty when OCR found no name line: the row is still listed (its
+    /// avatar marks a room), so a short or odd preview cannot hide a room from `rooms`.
     pub name: String,
     pub preview: Option<String>,
     pub unread: bool,
     pub is_self: Option<bool>,
     pub point: (i32, i32),
+    /// Fingerprint of the row's avatar and name pixels (see `row_fingerprint`). `open_room_row`
+    /// checks it right before the click, which also covers rows whose name OCR failed.
+    pub row_hash: String,
 }
 
 impl RoomItem {
     pub fn to_public_json(&self) -> Value {
         json!({
             "rowIndex": self.row_index,
-            "name": self.name,
+            "name": if self.name.is_empty() { Value::Null } else { json!(self.name) },
             "preview": self.preview,
             "unread": self.unread,
             "isSelf": self.is_self,
+            "rowHash": self.row_hash,
             "textExact": false,
             "source": "windows_ocr",
         })
     }
+}
+
+/// Length of a `rowHash`: a 64-bit avatar signature and a 192-bit name signature, in hex.
+pub const ROW_HASH_HEX_LEN: usize = 64;
+/// Bits a row's avatar / name signature may differ by and still count as the same row.
+/// Same-row noise (hover or selection tint, rounding) stays far below these; another room in
+/// the slot differs by far more, unless both avatar and name look alike.
+const ROW_HASH_AVATAR_TOLERANCE: u32 = 6;
+const ROW_HASH_NAME_TOLERANCE: u32 = 8;
+
+fn luma(p: (u8, u8, u8)) -> u64 {
+    // Frame pixels are (b, g, r).
+    (p.2 as u64 * 299 + p.1 as u64 * 587 + p.0 as u64 * 114) / 1000
+}
+
+fn ink(p: (u8, u8, u8), bg: (u8, u8, u8)) -> u64 {
+    let d = (p.0 as i32 - bg.0 as i32)
+        .abs()
+        .max((p.1 as i32 - bg.1 as i32).abs())
+        .max((p.2 as i32 - bg.2 as i32).abs());
+    (d as u64).saturating_sub(6)
+}
+
+/// Difference-hash bits of a `cols+1` x `rows` grid of cell means over `[x0,x1) x [y0,y1)`:
+/// bit = the cell is clearly denser than its right neighbour. Means, not sums: integer cell
+/// edges make neighbouring cells a pixel wider or narrower. A hover tint scales a row's ink
+/// together, and the comparison is by ratio, so the tint leaves the bits alone.
+fn dhash_bits<F>(
+    frame: &Frame,
+    (x0, x1): (usize, usize),
+    (y0, y1): (usize, usize),
+    cols: usize,
+    rows: usize,
+    clip_right: usize,
+    value: F,
+) -> Vec<bool>
+where
+    F: Fn(usize, usize) -> u64,
+{
+    let cells_x = cols + 1;
+    let width = x1.saturating_sub(x0).max(cells_x);
+    let height = y1.saturating_sub(y0).max(rows);
+    let mut bits = Vec::with_capacity(cols * rows);
+    for r in 0..rows {
+        let cy0 = y0 + height * r / rows;
+        let cy1 = y0 + height * (r + 1) / rows;
+        let mut means = Vec::with_capacity(cells_x);
+        for c in 0..cells_x {
+            let cx0 = x0 + width * c / cells_x;
+            let cx1 = x0 + width * (c + 1) / cells_x;
+            let mut sum = 0u64;
+            let mut count = 0u64;
+            for y in cy0..cy1.min(frame.height) {
+                for x in cx0..cx1.min(frame.width).min(clip_right) {
+                    sum += value(x, y);
+                    count += 1;
+                }
+            }
+            // x16 keeps fractions of a level.
+            means.push(if count == 0 { 0 } else { sum * 16 / count });
+        }
+        for c in 0..cols {
+            let (left, right) = (means[c], means[c + 1]);
+            bits.push(left > right + right / 16 + 32);
+        }
+    }
+    bits
+}
+
+/// The text lines of one room row, found from pixels rather than from OCR: runs of pixel rows
+/// in `[x0, x1)` (left of the time column) that hold ink against the row's own background,
+/// as `(top, bottom)` frame rows. The first is the room name; any below are the preview. Where
+/// the name sits depends on the row (it is lower without a preview line), so this, not a fixed
+/// offset, decides which OCR text is the name.
+pub fn text_lines(
+    frame: &Frame,
+    top: usize,
+    bottom: usize,
+    (x0, x1): (usize, usize),
+    bg_x: usize,
+    scale: f64,
+) -> Vec<(usize, usize)> {
+    if frame.width == 0 {
+        return Vec::new();
+    }
+    let bx = bg_x.min(frame.width - 1);
+    let gap = ((3.0 * scale).round() as usize).max(2);
+    let min_height = ((3.0 * scale).round() as usize).max(2);
+    let mut lines: Vec<(usize, usize)> = Vec::new();
+    let mut run: Option<(usize, usize)> = None;
+    for y in top..bottom.min(frame.height) {
+        let bg = frame.pixel(bx, y);
+        let inked = (x0..x1.min(frame.width))
+            .filter(|&x| ink(frame.pixel(x, y), bg) > 48)
+            .take(2)
+            .count();
+        if inked < 2 {
+            continue;
+        }
+        run = Some(match run {
+            Some((start, end)) if y - end <= gap => (start, y + 1),
+            Some(done) => {
+                lines.push(done);
+                (y, y + 1)
+            }
+            None => (y, y + 1),
+        });
+    }
+    lines.extend(run);
+    lines.retain(|&(start, end)| end - start >= min_height);
+    lines
+}
+
+fn bits_hex(bits: &[bool]) -> String {
+    bits.chunks(4)
+        .map(|nibble| {
+            let v = nibble.iter().fold(0u32, |acc, &b| (acc << 1) | b as u32);
+            char::from_digit(v, 16).unwrap_or('0')
+        })
+        .collect()
+}
+
+/// A signature of one room row, from the pixels that identify the room: the avatar and the name
+/// line (`name_center`, from `text_lines`) left of the time column. The preview, time and unread
+/// badge are left out, so a new message in the same room keeps it, while another room sliding
+/// into the slot changes it. Name pixels are measured against the row's own background
+/// (sampled at `bg_x` on each line), so a hover or selection tint does not change them.
+/// Compare signatures with `row_hash_matches`, never with `==`: antialiased edges can flip a bit.
+pub fn row_fingerprint(
+    frame: &Frame,
+    midpoint: usize,
+    name_center: usize,
+    avatar_x: (usize, usize),
+    name_x: (usize, usize),
+    bg_x: usize,
+    scale: f64,
+) -> String {
+    let px = |v: f64| (v * scale).round() as usize;
+    if frame.width == 0 || frame.height == 0 {
+        return "0".repeat(ROW_HASH_HEX_LEN);
+    }
+    let bx = bg_x.min(frame.width - 1);
+
+    let inset = px(3.0);
+    let ax0 = avatar_x.0 + inset;
+    let ax1 = avatar_x.1.saturating_sub(inset).max(ax0 + 9);
+    let half = px(20.0);
+    let avatar = dhash_bits(
+        frame,
+        (ax0, ax1),
+        (midpoint.saturating_sub(half), midpoint + half),
+        8,
+        8,
+        usize::MAX,
+        |x, y| luma(frame.pixel(x, y)),
+    );
+
+    let (name_left, name_right) = name_x;
+    let name_half = px(9.0).max(4);
+    let name = dhash_bits(
+        frame,
+        (name_left, name_left + 49 * px(3.0).max(1)),
+        (name_center.saturating_sub(name_half), name_center + name_half),
+        48,
+        4,
+        name_right,
+        |x, y| ink(frame.pixel(x, y), frame.pixel(bx, y)),
+    );
+    let mut out = bits_hex(&avatar);
+    out.push_str(&bits_hex(&name));
+    out
+}
+
+fn parse_row_hash(h: &str) -> Option<(u64, [u64; 3])> {
+    if h.len() != ROW_HASH_HEX_LEN || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let word = |i: usize| u64::from_str_radix(&h[i * 16..(i + 1) * 16], 16).ok();
+    Some((word(0)?, [word(1)?, word(2)?, word(3)?]))
+}
+
+/// Whether `rowHash` has the shape `row_fingerprint` produces.
+pub fn row_hash_is_valid(h: &str) -> bool {
+    parse_row_hash(h).is_some()
+}
+
+/// Whether two row signatures describe the same room row (see `row_fingerprint`).
+pub fn row_hash_matches(expected: &str, actual: &str) -> bool {
+    match (parse_row_hash(expected), parse_row_hash(actual)) {
+        (Some((ea, en)), Some((aa, an))) => {
+            let name_diff: u32 = en.iter().zip(an.iter()).map(|(a, b)| (a ^ b).count_ones()).sum();
+            (ea ^ aa).count_ones() <= ROW_HASH_AVATAR_TOLERANCE && name_diff <= ROW_HASH_NAME_TOLERANCE
+        }
+        _ => false,
+    }
+}
+
+/// Drops the "나" self-badge misread ("0 ", "O ", "ㅇ ") from the front of a self-chat name.
+fn strip_self_prefix(name: String, is_self: bool) -> String {
+    if is_self && (name.starts_with("0 ") || name.starts_with("O ") || name.starts_with("ㅇ ")) {
+        let stripped = name.chars().skip(2).collect::<String>().trim_start().to_string();
+        if !stripped.is_empty() {
+            return stripped;
+        }
+    }
+    name
+}
+
+/// `[x0, x1) x [y0, y1)` of `source` redrawn for OCR: each pixel's difference from its row's
+/// background (`background(y)`) as gray on white, inside a white `margin`.
+fn text_on_white<B>(
+    source: &Frame,
+    (x0, x1): (usize, usize),
+    (y0, y1): (usize, usize),
+    background: B,
+    margin: usize,
+) -> Frame
+where
+    B: Fn(usize) -> (u8, u8, u8),
+{
+    let x1 = x1.min(source.width).max(x0);
+    let y1 = y1.min(source.height).max(y0);
+    let width = x1 - x0 + 2 * margin;
+    let height = y1 - y0 + 2 * margin;
+    let mut data = vec![255u8; width * height * 4];
+    for px in data.chunks_exact_mut(4) {
+        px[3] = 0;
+    }
+    for y in y0..y1 {
+        let bg = background(y);
+        for x in x0..x1 {
+            let p = source.pixel(x, y);
+            let d = (p.0 as i32 - bg.0 as i32)
+                .abs()
+                .max((p.1 as i32 - bg.1 as i32).abs())
+                .max((p.2 as i32 - bg.2 as i32).abs());
+            // Stretch a little: text on a gray hover background has less contrast.
+            let v = 255 - (d * 5 / 4).min(255) as u8;
+            let i = ((y - y0 + margin) * width + (x - x0 + margin)) * 4;
+            data[i] = v;
+            data[i + 1] = v;
+            data[i + 2] = v;
+        }
+    }
+    Frame::new(width, height, data)
+}
+
+/// The right end of the text that starts at `x0`, over the pixel rows `[y0, y1)`: the last
+/// inked column (against each row's own background) before a blank stretch of `gap` columns.
+/// The gap keeps the time column out: a date there ("2025-12-05") reaches left of `x1`.
+fn ink_right(
+    frame: &Frame,
+    (y0, y1): (usize, usize),
+    (x0, x1): (usize, usize),
+    bg_x: usize,
+    gap: usize,
+) -> Option<usize> {
+    if frame.width == 0 {
+        return None;
+    }
+    let bx = bg_x.min(frame.width - 1);
+    let y1 = y1.min(frame.height);
+    let backgrounds: Vec<(u8, u8, u8)> = (y0..y1).map(|y| frame.pixel(bx, y)).collect();
+    let mut rightmost: Option<usize> = None;
+    for x in x0..x1.min(frame.width) {
+        if x - rightmost.unwrap_or(x0) > gap {
+            break;
+        }
+        if (y0..y1).any(|y| ink(frame.pixel(x, y), backgrounds[y - y0]) > 48) {
+            rightmost = Some(x);
+        }
+    }
+    rightmost
+}
+
+/// The rows of the room list as centre lines, from the avatar runs and the row pitch. Rows are
+/// evenly spaced, but an avatar is only found where its pixels differ from the background, so a
+/// pale or mostly white profile picture is found in part or not at all. So: the pitch comes from
+/// neighbouring full avatars; a partial avatar inside the list is snapped onto that spacing; and
+/// a slot with no avatar between two rows (or past the last one) is a row when `has_text` finds
+/// text in it. Avatar runs cut by the frame edge keep their own centre, as before.
+pub fn row_centers<T>(
+    frame: &Frame,
+    avatars: &[(usize, usize)],
+    expected_height: usize,
+    scale: f64,
+    has_text: T,
+) -> (usize, Vec<usize>)
+where
+    T: Fn(usize, usize) -> bool,
+{
+    if avatars.is_empty() {
+        return (expected_height, Vec::new());
+    }
+    let mut heights: Vec<usize> = avatars.iter().map(|(a, b)| b - a).collect();
+    heights.sort_unstable();
+    let typical = heights[heights.len() / 2];
+    let slack = ((4.0 * scale).round() as usize).max(2);
+    let inside = |&(a, b): &(usize, usize)| a > 0 && b < frame.height;
+    let full = |r: &(usize, usize)| inside(r) && (r.1 - r.0).abs_diff(typical) <= slack;
+    let mid = |&(a, b): &(usize, usize)| (a + b) as f64 / 2.0;
+
+    let expected = expected_height as f64;
+    let mut steps: Vec<f64> = avatars
+        .windows(2)
+        .filter(|w| full(&w[0]) && full(&w[1]))
+        .map(|w| mid(&w[1]) - mid(&w[0]))
+        .filter(|d| *d >= 0.8 * expected && *d <= 1.25 * expected)
+        .collect();
+    steps.sort_by(|a, b| a.total_cmp(b));
+    let pitch = steps.get(steps.len() / 2).copied().unwrap_or(expected);
+
+    // Snap partial avatars inside the list onto the spacing of the nearest full one.
+    let mut centers: Vec<f64> = Vec::with_capacity(avatars.len());
+    for (i, run) in avatars.iter().enumerate() {
+        let m = mid(run);
+        if full(run) || !inside(run) {
+            centers.push(m);
+            continue;
+        }
+        let anchor = avatars[..i]
+            .iter()
+            .rev()
+            .chain(avatars[i + 1..].iter())
+            .filter(|r| full(r))
+            .map(mid)
+            .min_by(|a, b| (a - m).abs().total_cmp(&(b - m).abs()));
+        let snapped = anchor.map(|a| a + ((m - a) / pitch).round() * pitch);
+        centers.push(match snapped {
+            Some(sn) if (sn - m).abs() <= 0.3 * pitch => sn,
+            _ => m,
+        });
+    }
+
+    let half = pitch / 2.0;
+    let text_at = |c: f64| {
+        let top = (c - half).max(0.0) as usize;
+        let bottom = ((c + half) as usize).min(frame.height);
+        bottom > top && has_text(top, bottom)
+    };
+    let edge = 12.0 * scale;
+    let mut rows: Vec<f64> = Vec::with_capacity(centers.len() + 4);
+    // Above the first avatar.
+    let mut above = Vec::new();
+    let mut c = centers[0] - pitch;
+    while c - edge >= 0.0 && text_at(c) {
+        above.push(c);
+        c -= pitch;
+    }
+    rows.extend(above.into_iter().rev());
+    // Between avatars: only where the gap is a whole number of rows.
+    for (i, &m) in centers.iter().enumerate() {
+        if let Some(&prev) = centers[..i].last() {
+            let gap = m - prev;
+            let k = (gap / pitch).round();
+            if k >= 2.0 && (gap - k * pitch).abs() <= 0.15 * pitch {
+                for j in 1..k as usize {
+                    let c = prev + gap * j as f64 / k;
+                    if text_at(c) {
+                        rows.push(c);
+                    }
+                }
+            }
+        }
+        rows.push(m);
+    }
+    // Below the last avatar.
+    let mut c = centers[centers.len() - 1] + pitch;
+    while c + edge <= frame.height as f64 && text_at(c) {
+        rows.push(c);
+        c += pitch;
+    }
+    let pitch_px = pitch.round().max(1.0) as usize;
+    let mut out: Vec<usize> = Vec::with_capacity(rows.len());
+    for c in rows {
+        let c = c.round().max(0.0) as usize;
+        if out.last().map_or(true, |&last| c > last + pitch_px / 2) {
+            out.push(c);
+        }
+    }
+    (pitch_px, out)
 }
 
 pub fn room_items<F>(frame: &Frame, mut recognize: F, dpi: u32) -> Vec<RoomItem>
@@ -312,28 +699,39 @@ where
         return Vec::new();
     }
 
-    let first_mid = (avatars[0].0 + avatars[0].1) / 2;
-    let origin = first_mid.saturating_sub(expected_height / 2);
+    let right = frame
+        .width
+        .saturating_sub((14.0 * scale).round() as usize)
+        .max(text_left + 1)
+        .min(frame.width);
+    let text_right_px = right
+        .saturating_sub((55.0 * scale).round() as usize)
+        .max(text_left + (50.0 * scale).round() as usize);
+    // Where to look for a row's text lines: the left part of the text column, well clear of
+    // the time column (a date like "2025-12-05" is wider than a time and reaches into it).
+    let line_x = (text_left, text_right_px.min(text_left + (160.0 * scale).round() as usize));
+    let (pitch, centers) = row_centers(frame, &avatars, expected_height, scale, |top, bottom| {
+        !text_lines(frame, top, bottom, line_x, bg_x, scale).is_empty()
+    });
 
     let mut items = Vec::new();
-    for (index, (a, b)) in avatars.into_iter().enumerate() {
-        let midpoint = (a + b) / 2;
-        let top = if index == 0 {
-            origin
-        } else {
-            midpoint.saturating_sub(expected_height / 2)
-        };
-        let bottom = frame
-            .height
-            .min(midpoint + expected_height / 2)
-            .min(top + expected_height);
-        let right = frame
-            .width
-            .saturating_sub((14.0 * scale).round() as usize)
-            .max(text_left + 1)
-            .min(frame.width);
+    for (index, midpoint) in centers.into_iter().enumerate() {
+        let top = midpoint.saturating_sub(pitch / 2);
+        let bottom = frame.height.min(top + pitch);
         let is_self = self_badge_present(frame, top, bottom, dpi);
-        let Ok(mut cropped) = frame.crop(text_left, top, right, bottom) else {
+        let text_gap = (80.0 * scale).round() as usize;
+        // OCR only the part of the row that holds its name and preview. Windows OCR returns
+        // nothing, or misplaced lines, for a very wide and mostly empty image: on a 2493 px
+        // wide list every row with a short name and preview came back empty.
+        let ocr_right = match ink_right(frame, (top, bottom), (text_left, text_right_px), bg_x, text_gap) {
+            Some(x) => (x + (16.0 * scale).round() as usize)
+                .max(text_left + (240.0 * scale).round() as usize)
+                .min(text_right_px),
+            None => text_right_px.min(right),
+        }
+        .max(text_left + 1)
+        .min(frame.width);
+        let Ok(mut cropped) = frame.crop(text_left, top, ocr_right, bottom) else {
             continue;
         };
         if is_self {
@@ -348,9 +746,8 @@ where
             );
         }
         let raw_lines = recognize(&cropped.scale(2));
-        let text_right = right
-            .saturating_sub((55.0 * scale).round() as usize)
-            .max(text_left + (50.0 * scale).round() as usize) as f64;
+        let text_right = text_right_px as f64;
+        let name_limit = 30.0 * scale;
         let mut lines: Vec<OcrLine> = raw_lines
             .into_iter()
             .map(|l| OcrLine {
@@ -360,33 +757,146 @@ where
                 width: l.width / 2.0,
                 height: l.height / 2.0,
             })
-            .filter(|l| l.x < text_right)
+            // By the middle, not the left edge: a date in the time column ("2025-12-05") is
+            // wide enough to start left of `text_right`.
+            .filter(|l| l.x + l.width / 2.0 < text_right)
             .collect();
         lines.sort_by(|a, b| {
             a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x))
         });
-        if lines.is_empty() || lines[0].y > 30.0 * scale {
-            continue;
+        let by_position = |a: &&OcrLine, b: &&OcrLine| a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x));
+        let by_x = |a: &&OcrLine, b: &&OcrLine| a.x.total_cmp(&b.x);
+        let join = |ls: &[&OcrLine], sep: &str| -> String {
+            ls.iter()
+                .map(|l| l.text.trim())
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join(sep)
+        };
+
+        // The row's text lines from pixels, relative to the row top: the first is the name.
+        let ink_lines: Vec<(f64, f64)> =
+            text_lines(frame, top, bottom, line_x, bg_x, scale)
+                .into_iter()
+                .map(|(a, b)| ((a - top) as f64, (b - top) as f64))
+                .collect();
+        let name_center = match ink_lines.first() {
+            Some(&(a, b)) => top + ((a + b) / 2.0) as usize,
+            None => top + (24.0 * scale).round() as usize,
+        };
+        let row_hash = row_fingerprint(
+            frame,
+            midpoint,
+            name_center,
+            (anchor_left, anchor_right),
+            (text_left, text_right_px),
+            bg_x,
+            scale,
+        );
+
+        let (mut name_lines, mut preview_lines): (Vec<&OcrLine>, Vec<&OcrLine>) =
+            if ink_lines.is_empty() {
+                // Nothing drawn left of the time column (or a capture we cannot read): the
+                // fixed rule, a top line high enough to be the name.
+                match lines.first() {
+                    Some(first) if first.y <= name_limit => (
+                        vec![first],
+                        lines[1..].iter().filter(|l| l.y >= first.y + 10.0 * scale).collect(),
+                    ),
+                    _ => (Vec::new(), lines.iter().collect()),
+                }
+            } else {
+                // Each OCR line belongs to the pixel line its middle is nearest to.
+                let distance = |(a, b): (f64, f64), c: f64| {
+                    if c < a {
+                        a - c
+                    } else if c > b {
+                        c - b
+                    } else {
+                        0.0
+                    }
+                };
+                let nearest = |l: &OcrLine| -> usize {
+                    let c = l.y + l.height / 2.0;
+                    ink_lines
+                        .iter()
+                        .enumerate()
+                        .min_by(|x, y| distance(*x.1, c).total_cmp(&distance(*y.1, c)))
+                        .map(|(i, _)| i)
+                        .unwrap_or(0)
+                };
+                lines.iter().partition(|l| nearest(l) == 0)
+            };
+        // Two OCR lines on the name's pixel line, one well below the other: the pixel lines ran
+        // together, and the lower one is the preview.
+        if let Some(first_y) = name_lines.iter().map(|l| l.y).min_by(|a, b| a.total_cmp(b)) {
+            let (keep, below): (Vec<&OcrLine>, Vec<&OcrLine>) = name_lines
+                .into_iter()
+                .partition(|l| l.y < first_y + 8.0 * scale);
+            name_lines = keep;
+            preview_lines.extend(below);
         }
-        let mut name = lines[0].text.clone();
-        if is_self
-            && (name.starts_with("0 ") || name.starts_with("O ") || name.starts_with("ㅇ "))
-        {
-            let stripped = name
-                .chars()
-                .skip(2)
-                .collect::<String>()
-                .trim_start()
-                .to_string();
-            if !stripped.is_empty() {
-                name = stripped;
+        name_lines.sort_by(by_x);
+        preview_lines.sort_by(by_position);
+        let mut name = join(&name_lines, " ");
+
+        if name.is_empty() {
+            // No OCR text on the name line. Windows OCR sometimes drops it when the row's text
+            // is short (a preview like "굿" or "ㅋㅋㅋ"), so read the name line alone, cropped
+            // to its pixels and enlarged. Whatever it finds, the row stays listed. The band
+            // stops left of the time column, or a time like "오후 3:12" could be read as the name.
+            let name_rows = match ink_lines.first() {
+                Some(&(a, b)) => (top + a as usize, top + b as usize),
+                None => (top, bottom.min(top + (34.0 * scale).round() as usize)),
+            };
+            let band_w = match ink_right(frame, name_rows, (text_left, text_right_px), bg_x, text_gap) {
+                Some(x) => (x + (16.0 * scale).round() as usize).saturating_sub(text_left),
+                None => cropped.width,
+            }
+            .max((120.0 * scale).round() as usize)
+            .min(cropped.width)
+            .max(1);
+            let pad = (6.0 * scale).round();
+            let (band_top, band_bottom) = match ink_lines.first() {
+                Some(&(a, b)) => (
+                    (a - pad).max(0.0) as usize,
+                    ((b + pad) as usize).min(cropped.height),
+                ),
+                None => (0, cropped.height.min((34.0 * scale).round() as usize)),
+            };
+            // The band as dark text on plain white with a margin: a hovered or selected row has
+            // a gray background, and OCR found nothing in "조준우" on it. Windows OCR is also
+            // sensitive to the text size, so try a few.
+            let bx = bg_x.min(frame.width - 1);
+            let band = text_on_white(
+                &cropped,
+                (0, band_w),
+                (band_top, band_bottom.max(band_top + 1).min(cropped.height)),
+                |y| frame.pixel(bx, (top + y).min(frame.height - 1)),
+                (8.0 * scale).round() as usize,
+            );
+            for factor in [3usize, 4, 2] {
+                let f = factor as f64;
+                let band_lines: Vec<OcrLine> = recognize(&band.scale(factor))
+                    .into_iter()
+                    .filter(|l| {
+                        !l.text.trim().is_empty()
+                            && (!ink_lines.is_empty() || l.y / f <= name_limit)
+                    })
+                    .collect();
+                let mut refs: Vec<&OcrLine> = band_lines.iter().collect();
+                if let Some(first_y) = refs.iter().map(|l| l.y).min_by(|a, b| a.total_cmp(b)) {
+                    refs.retain(|l| l.y < first_y + f * 8.0 * scale);
+                }
+                refs.sort_by(by_x);
+                name = join(&refs, " ");
+                if !name.is_empty() {
+                    break;
+                }
             }
         }
-        let preview_lines: Vec<&str> = lines[1..]
-            .iter()
-            .filter(|l| l.y >= lines[0].y + 10.0 * scale)
-            .map(|l| l.text.as_str())
-            .collect();
+        let preview_lines: Vec<&str> = preview_lines.iter().map(|l| l.text.as_str()).collect();
+        let name = strip_self_prefix(name, is_self);
         let preview = if preview_lines.is_empty() {
             None
         } else {
@@ -399,6 +909,7 @@ where
             unread: badge_present(frame, top, bottom, dpi),
             is_self: if is_self { Some(true) } else { None },
             point: ((46.0 * scale).round() as i32, midpoint as i32),
+            row_hash,
         });
     }
     items

@@ -51,8 +51,12 @@ impl KakaoBackend for MockMcpBackend {
     fn open_room(&self, window_title: &str, _require_self: bool) -> Result<Value> {
         Ok(json!({"status": "ok", "windowTitle": window_title}))
     }
-    fn open_room_row(&self, room_name: &str, row_index: i64) -> Result<Value> {
-        Ok(json!({"status": "ok", "byRow": row_index, "requestedTitle": room_name}))
+    fn open_room_row(&self, room_name: &str, row_index: i64, row_hash: Option<&str>) -> Result<Value> {
+        let mut out = json!({"status": "ok", "byRow": row_index, "requestedTitle": room_name});
+        if let Some(h) = row_hash {
+            out["rowHash"] = json!(h);
+        }
+        Ok(out)
     }
     fn close_room(&self, window_title: &str) -> Result<Value> {
         Ok(json!({"status": "ok", "windowTitle": window_title}))
@@ -733,4 +737,30 @@ fn open_with_row_index_opens_by_position_and_refuses_require_self() {
         &args(json!({"window_title": "가상방", "row_index": 0, "require_self": true}))).is_err());
     assert!(dispatch_tool(&backend, "kakaotalk_ax_open",
         &args(json!({"window_title": "가상방", "row_index": "x"}))).is_err());
+}
+
+#[test]
+fn open_with_row_hash_opens_an_unnamed_row_and_needs_a_check() {
+    use kakaotalk_ax::mcp::dispatch_tool;
+    let backend = MockMcpBackend::new();
+    let args = |v: Value| v.as_object().unwrap().clone();
+    // A row whose name OCR failed (`name: null` in rooms) opens by index and fingerprint alone.
+    let unnamed = dispatch_tool(&backend, "kakaotalk_ax_open",
+        &args(json!({"row_index": 3, "row_hash": "00ff00ff00ff00ff"}))).unwrap();
+    assert_eq!(unnamed, json!({"status": "ok", "byRow": 3, "requestedTitle": "", "rowHash": "00ff00ff00ff00ff"}));
+    let null_title = dispatch_tool(&backend, "kakaotalk_ax_open",
+        &args(json!({"window_title": null, "row_index": 3, "row_hash": "00ff00ff00ff00ff"}))).unwrap();
+    assert_eq!(null_title["byRow"], 3);
+    let both = dispatch_tool(&backend, "kakaotalk_ax_open",
+        &args(json!({"window_title": "가상방 6", "row_index": 2, "row_hash": "abc"}))).unwrap();
+    assert_eq!(both["requestedTitle"], "가상방 6");
+    assert_eq!(both["rowHash"], "abc");
+    // Index alone carries no check against a list that moved.
+    assert!(dispatch_tool(&backend, "kakaotalk_ax_open", &args(json!({"row_index": 3}))).is_err());
+    assert!(dispatch_tool(&backend, "kakaotalk_ax_open",
+        &args(json!({"window_title": " ", "row_index": 3}))).is_err());
+    // A fingerprint means nothing without the row it belongs to, and name opens still need a name.
+    assert!(dispatch_tool(&backend, "kakaotalk_ax_open",
+        &args(json!({"window_title": "가상방", "row_hash": "abc"}))).is_err());
+    assert!(dispatch_tool(&backend, "kakaotalk_ax_open", &args(json!({}))).is_err());
 }

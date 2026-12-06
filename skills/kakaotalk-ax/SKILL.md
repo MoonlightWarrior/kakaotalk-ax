@@ -31,6 +31,7 @@ Windows에서도 같은 명령(`kax.exe` 또는 `kax`)을 사용한다. 채팅�
   안 읽은 방은 `kakaotalk_ax_rooms(folder="안읽음")`(`kax ax-call rooms`)으로 고른다. 폴더 이름은 `kakaotalk_ax_folders`로 확인한다(macOS).
   단체방 대화상대는 방을 연 뒤 `kakaotalk_ax_members(window_title)`(`kax ax-call members`)로 읽는다(macOS).
   동명 방은 중단한다. Windows 목록의 `windows_ocr` 이름과 미리보기는 탐색용이다. 열린 창의 원문 제목을 확인하고 사용한다.
+  Windows에서 OCR 이름으로 열리지 않거나 `name=null`인 행은 `kakaotalk_ax_open(window_title=<rooms의 name, null이면 생략>, row_index=<rowIndex>, row_hash=<rowHash>)`로 연다.
 - 한 방은 `kakaotalk_ax_read`, 여러 방은 `kakaotalk_ax_read_many(window_titles=[...])`를 사용한다.
   일괄 도구가 창 열기와 읽기를 수행한다. macOS는 병렬, Windows는 포커스·클립보드 충돌 방지를 위해 순차 조회한다.
   `close_after=true`이면 그 호출이 새로 연 창만 닫는다. 창만 닫기는 `kakaotalk_ax_close`이며 초안은 보존한다.
