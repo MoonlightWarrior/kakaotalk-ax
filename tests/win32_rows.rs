@@ -107,7 +107,7 @@ fn room_ocr_runs_on_row_crops_and_unread_is_pixel_derived() {
         96,
     );
     assert_eq!(recognized.len(), 2);
-    assert!(recognized.iter().all(|&(w, h)| w > 400 && h >= 135));
+    assert!(recognized.iter().all(|&(w, h)| w == (256 - 78) * 2 && h >= 135));
     assert_eq!(items.iter().map(|i| i.row_index).collect::<Vec<_>>(), vec![0, 1]);
     assert_eq!(items.iter().map(|i| i.unread).collect::<Vec<_>>(), vec![true, false]);
     assert_eq!(items[0].preview.as_deref(), Some("미리 보기"));
@@ -333,7 +333,7 @@ fn the_name_is_the_first_pixel_line_wherever_it_sits() {
             match calls.len() {
                 1 => vec![OcrLine { text: "이강훈".into(), x: 4.0, y: 62.0, width: 80.0, height: 24.0 }],
                 2 => vec![],
-                // Row 1's name line alone: rows 25..44 of the row, at 3x.
+                // Row 1's name line alone: rows 22..47 of the row, 120 px wide, at 3x.
                 3 => vec![OcrLine { text: "원대한".into(), x: 6.0, y: 9.0, width: 120.0, height: 39.0 }],
                 _ => vec![],
             }
@@ -343,7 +343,7 @@ fn the_name_is_the_first_pixel_line_wherever_it_sits() {
     assert_eq!(items[0].name, "이강훈");
     assert_eq!(items[0].preview, None);
     assert_eq!(calls.len(), 3, "row 0 needed no second look");
-    assert_eq!(calls[2], ((256 - 78) * 3, (44 - 25) * 3));
+    assert_eq!(calls[2], (120 * 3, (47 - 22) * 3));
     assert_eq!(items[1].name, "원대한");
 }
 
@@ -442,4 +442,19 @@ fn a_date_in_the_time_column_stays_out_of_the_name() {
     );
     assert_eq!(items[0].name, "이준혁");
     assert_eq!(items[0].preview, None);
+}
+
+#[test]
+fn ocr_sees_only_the_text_part_of_a_wide_row() {
+    // 12/07 on a real PC: the list was 2493 px wide, so each row went to OCR as a 4802x140
+    // image that was almost all blank, and rows with a short name and preview came back empty.
+    let mut rects = vec![(20, 9, 69, 61, (0, 0, 0))];
+    rects.extend(syllables(16, &[0, 1, 2]));           // name ends at x 120
+    rects.push((80, 40, 92, 50, (120, 120, 120)));     // a one-syllable preview
+    rects.push((2420, 20, 2470, 30, (150, 150, 150))); // the time, far right
+    let picture = make_frame(2493, 70, &rects);
+    let mut crops = Vec::new();
+    room_items(&picture, |crop| { crops.push((crop.width, crop.height)); Vec::new() }, 96);
+    // The row: 240 px of text column at 2x. Then the name line alone: 120 px at 3x.
+    assert_eq!(crops, vec![(240 * 2, 140), (120 * 3, (13 + 12) * 3)]);
 }

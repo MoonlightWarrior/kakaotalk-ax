@@ -462,6 +462,34 @@ fn strip_self_prefix(name: String, is_self: bool) -> String {
     name
 }
 
+/// The right end of the text that starts at `x0`, over the pixel rows `[y0, y1)`: the last
+/// inked column (against each row's own background) before a blank stretch of `gap` columns.
+/// The gap keeps the time column out: a date there ("2025-12-05") reaches left of `x1`.
+fn ink_right(
+    frame: &Frame,
+    (y0, y1): (usize, usize),
+    (x0, x1): (usize, usize),
+    bg_x: usize,
+    gap: usize,
+) -> Option<usize> {
+    if frame.width == 0 {
+        return None;
+    }
+    let bx = bg_x.min(frame.width - 1);
+    let y1 = y1.min(frame.height);
+    let backgrounds: Vec<(u8, u8, u8)> = (y0..y1).map(|y| frame.pixel(bx, y)).collect();
+    let mut rightmost: Option<usize> = None;
+    for x in x0..x1.min(frame.width) {
+        if x - rightmost.unwrap_or(x0) > gap {
+            break;
+        }
+        if (y0..y1).any(|y| ink(frame.pixel(x, y), backgrounds[y - y0]) > 48) {
+            rightmost = Some(x);
+        }
+    }
+    rightmost
+}
+
 /// The rows of the room list as centre lines, from the avatar runs and the row pitch. Rows are
 /// evenly spaced, but an avatar is only found where its pixels differ from the background, so a
 /// pale or mostly white profile picture is found in part or not at all. So: the pitch comes from
@@ -652,7 +680,19 @@ where
         let top = midpoint.saturating_sub(pitch / 2);
         let bottom = frame.height.min(top + pitch);
         let is_self = self_badge_present(frame, top, bottom, dpi);
-        let Ok(mut cropped) = frame.crop(text_left, top, right, bottom) else {
+        let text_gap = (80.0 * scale).round() as usize;
+        // OCR only the part of the row that holds its name and preview. Windows OCR returns
+        // nothing, or misplaced lines, for a very wide and mostly empty image: on a 2493 px
+        // wide list every row with a short name and preview came back empty.
+        let ocr_right = match ink_right(frame, (top, bottom), (text_left, text_right_px), bg_x, text_gap) {
+            Some(x) => (x + (16.0 * scale).round() as usize)
+                .max(text_left + (240.0 * scale).round() as usize)
+                .min(text_right_px),
+            None => text_right_px.min(right),
+        }
+        .max(text_left + 1)
+        .min(frame.width);
+        let Ok(mut cropped) = frame.crop(text_left, top, ocr_right, bottom) else {
             continue;
         };
         if is_self {
@@ -766,11 +806,18 @@ where
             // is short (a preview like "굿" or "ㅋㅋㅋ"), so read the name line alone, cropped
             // to its pixels and enlarged. Whatever it finds, the row stays listed. The band
             // stops left of the time column, or a time like "오후 3:12" could be read as the name.
-            let band_w = cropped
-                .width
-                .min(text_right_px.saturating_sub(text_left))
-                .max(1);
-            let pad = (3.0 * scale).round();
+            let name_rows = match ink_lines.first() {
+                Some(&(a, b)) => (top + a as usize, top + b as usize),
+                None => (top, bottom.min(top + (34.0 * scale).round() as usize)),
+            };
+            let band_w = match ink_right(frame, name_rows, (text_left, text_right_px), bg_x, text_gap) {
+                Some(x) => (x + (16.0 * scale).round() as usize).saturating_sub(text_left),
+                None => cropped.width,
+            }
+            .max((120.0 * scale).round() as usize)
+            .min(cropped.width)
+            .max(1);
+            let pad = (6.0 * scale).round();
             let (band_top, band_bottom) = match ink_lines.first() {
                 Some(&(a, b)) => (
                     (a - pad).max(0.0) as usize,
