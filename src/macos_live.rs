@@ -18,15 +18,20 @@ use serde_json::{json, Map, Value};
 
 use crate::ax_core::AxDriver;
 use crate::error::{KaxError, Result};
+use crate::macos_friend_chat::{
+    friend_avatar_flow, list_friends_flow, open_friend_chat_flow, FriendChatUi, FriendRowFacts, Pane,
+    FRIEND_DISPLAY_NAME_ID, FRIEND_STATUS_MESSAGE_ID, MAX_FRIEND_ROWS,
+};
 use crate::macos_rows::{centered_layout, own_side_layout, row_shape, LayoutNeed, SenderContext};
 use crate::macos_ax_logic::{
+    button_to_press, inspect_modal, modal_gone, window_gone, ModalInspection, SheetTree,
     call_deadline, call_timeout, chat_window_check, check_search_toolbar_geometry,
     close_allowed_composers, is_macos_self_alias, member_item, member_limit_stop,
     parse_member_button, read_timeout, readable_transcript_check, resolve_self_menu_outcome,
-    match_room_name, parse_folder_label, parse_room_row_labels, room_scroll_step, room_scroll_stop,
+    match_room_name, parse_folder_label, parse_room_row_labels, room_row_scroll_value, room_scroll_moved_by_user, room_scroll_should_restore, room_scroll_step, room_scroll_stop,
     ROOM_FOLDER_LIST_TITLE,
     room_row_is_self, split_room_type_prefix, verify_bound_self_window, ROOM_BADGE_SELF,
-    AxFrame, COMPOSER_LABELS, MAX_MEMBER_LIMIT, MAX_ROOM_SCROLL_LIMIT, READ_ROW_CAP, SEARCH_ROW_CAP, SEND_TAIL_MAX_ROWS, SEARCH_TOOLBAR_BUTTON_COUNT,
+    AxFrame, COMPOSER_LABELS, MAX_MEMBER_LIMIT, MAX_ROOM_SCROLL_LIMIT, optional_scan_may_continue, OLDEST_DATE_SCAN_ROWS, READ_RANGE_MAX_ROWS, READ_ROW_CAP, SEARCH_ROW_CAP, SEND_TAIL_MAX_ROWS, SEARCH_TOOLBAR_BUTTON_COUNT,
     SELF_MENU_TITLES, SELF_PROFILE_LABELS, SEND_BUTTON_TITLES,
 };
 
@@ -545,6 +550,157 @@ unsafe fn sc_window_frame(sc_win: *mut c_void) -> CGRect {
     }
 }
 
+/// Captures the app window titled `title` (process `pid`) with ScreenCaptureKit at twice its
+/// point size and crops `rect` (screen points) from it. Blocked reasons start with `prefix`
+/// (`{prefix}_capture_timeout`, `_capture_window_not_unique`, `_not_fully_visible`,
+/// `_window_capture_failed`, `_crop_failed`).
+fn capture_window_crop(pid: i32, title: &str, rect: CGRect, prefix: &str) -> Result<CfRef> {
+    ensure_ns_application_shared();
+
+    // ScreenCaptureKit: SCShareableContent.getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:
+    let (tx, rx) = mpsc::channel::<Option<usize>>();
+    let content_block = RcBlock::new(move |content: *mut c_void, _err: *mut c_void| {
+        let retained = if content.is_null() {
+            None
+        } else {
+            unsafe { CFRetain(content as CFTypeRef) };
+            Some(content as usize)
+        };
+        let _ = tx.send(retained);
+    });
+    unsafe {
+        let sc_cls = cls("SCShareableContent");
+        let f: extern "C" fn(*mut c_void, *mut c_void, u8, u8, *const c_void) =
+            std::mem::transmute(objc_msgSend as *const ());
+        f(
+            sc_cls,
+            sel("getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:"),
+            1,
+            0,
+            &*content_block as *const _ as *const c_void,
+        );
+    }
+    let content_ptr = rx
+        .recv_timeout(Duration::from_secs(3))
+        .map_err(|_| KaxError::blocked(format!("{prefix}_capture_timeout")))?
+        .ok_or_else(|| KaxError::blocked(format!("{prefix}_capture_window_not_unique")))?;
+    let _content_guard = CfRef(content_ptr as CFTypeRef);
+
+    let (capture_win, window_rect) = unsafe {
+        let get_wins: extern "C" fn(*mut c_void, *mut c_void) -> CFArrayRef =
+            std::mem::transmute(objc_msgSend as *const ());
+        let wins = get_wins(content_ptr as *mut c_void, sel("windows"));
+        let mut cands = Vec::new();
+        if !wins.is_null() {
+            let cnt = CFArrayGetCount(wins);
+            let get_app: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let get_pid: extern "C" fn(*mut c_void, *mut c_void) -> i32 =
+                std::mem::transmute(objc_msgSend as *const ());
+            let get_title: extern "C" fn(*mut c_void, *mut c_void) -> CFStringRef =
+                std::mem::transmute(objc_msgSend as *const ());
+            for i in 0..cnt {
+                let w = CFArrayGetValueAtIndex(wins, i) as *mut c_void;
+                let app = get_app(w, sel("owningApplication"));
+                if app.is_null() || get_pid(app, sel("processID")) != pid {
+                    continue;
+                }
+                let t = cf_to_string(get_title(w, sel("title"))).unwrap_or_default();
+                if t == title {
+                    cands.push(w);
+                }
+            }
+        }
+        if cands.len() != 1 {
+            return Err(KaxError::blocked(format!("{prefix}_capture_window_not_unique")));
+        }
+        let w = cands[0];
+        (w, sc_window_frame(w))
+    };
+
+    if !window_rect.contains(&rect) {
+        return Err(KaxError::blocked(format!("{prefix}_not_fully_visible")));
+    }
+
+    let captured_img: CGImageRef = unsafe {
+        let alloc: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let filter_alloc = alloc(cls("SCContentFilter"), sel("alloc"));
+        let init_filter: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let filter = init_filter(
+            filter_alloc,
+            sel("initWithDesktopIndependentWindow:"),
+            capture_win,
+        );
+        let _filter_guard = CfRef(filter as CFTypeRef);
+
+        let cfg = alloc(alloc(cls("SCStreamConfiguration"), sel("alloc")), sel("init"));
+        let _cfg_guard = CfRef(cfg as CFTypeRef);
+        let set_usize: extern "C" fn(*mut c_void, *mut c_void, usize) =
+            std::mem::transmute(objc_msgSend as *const ());
+        let set_bool: extern "C" fn(*mut c_void, *mut c_void, u8) =
+            std::mem::transmute(objc_msgSend as *const ());
+        set_usize(cfg, sel("setWidth:"), (window_rect.size.width * 2.0) as usize);
+        set_usize(cfg, sel("setHeight:"), (window_rect.size.height * 2.0) as usize);
+        set_bool(cfg, sel("setShowsCursor:"), 0);
+        set_bool(cfg, sel("setScalesToFit:"), 1);
+        set_bool(cfg, sel("setIgnoreShadowsSingleWindow:"), 1);
+
+        let (tx2, rx2) = mpsc::channel::<Option<usize>>();
+        let cap_block = RcBlock::new(move |img: CGImageRef, _err: *mut c_void| {
+            let retained = if img.is_null() {
+                None
+            } else {
+                CGImageRetain(img);
+                Some(img as usize)
+            };
+            let _ = tx2.send(retained);
+        });
+        let sc_mgr = cls("SCScreenshotManager");
+        let cap_fn: extern "C" fn(
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+            *const c_void,
+        ) = std::mem::transmute(objc_msgSend as *const ());
+        cap_fn(
+            sc_mgr,
+            sel("captureImageWithFilter:configuration:completionHandler:"),
+            filter,
+            cfg,
+            &*cap_block as *const _ as *const c_void,
+        );
+        rx2.recv_timeout(Duration::from_secs(3))
+            .map_err(|_| KaxError::blocked(format!("{prefix}_window_capture_failed")))?
+            .ok_or_else(|| KaxError::blocked(format!("{prefix}_window_capture_failed")))?
+            as CGImageRef
+    };
+    let cap_guard = CfRef(captured_img);
+
+    let cap_w = unsafe { CGImageGetWidth(cap_guard.as_ptr()) } as f64;
+    let cap_h = unsafe { CGImageGetHeight(cap_guard.as_ptr()) } as f64;
+    let scale_x = cap_w / window_rect.size.width;
+    let scale_y = cap_h / window_rect.size.height;
+    let crop_rect = CGRect {
+        origin: CGPoint {
+            x: (rect.min_x() - window_rect.min_x()) * scale_x,
+            y: (rect.min_y() - window_rect.min_y()) * scale_y,
+        },
+        size: CGSize {
+            width: rect.size.width * scale_x,
+            height: rect.size.height * scale_y,
+        },
+    }
+    .integral();
+    let crop = unsafe { CGImageCreateWithImageInRect(cap_guard.as_ptr(), crop_rect) };
+    if crop.is_null() {
+        return Err(KaxError::blocked(format!("{prefix}_crop_failed")));
+    }
+    Ok(CfRef(crop))
+}
+
 fn encode_cgimage_png(image: CGImageRef) -> Result<Vec<u8>> {
     unsafe {
         let data = CFDataCreateMutable(std::ptr::null(), 0);
@@ -705,6 +861,78 @@ fn ax_equal(a: &CfRef, b: &CfRef) -> bool {
 /// Node budget for one read pass: generous enough for `SEARCH_ROW_CAP` rows of ~5-10 nodes.
 const MAX_READ_NODES: usize = 100_000;
 
+/// The live AX tree for [`inspect_modal`] / [`modal_gone`]: a failed AX call is `None`. Only a
+/// text, title or description may be missing (read as empty); children and role must be read.
+struct LiveSheets;
+
+impl LiveSheets {
+    fn copy(el: &CfRef, name: &str) -> Option<Option<CfRef>> {
+        let attr = cf_string(name);
+        let mut val: CFTypeRef = std::ptr::null();
+        let rc = unsafe { AXUIElementCopyAttributeValue(el.as_ptr(), attr.as_ptr(), &mut val) };
+        match rc {
+            K_AX_ERROR_SUCCESS => Some(unsafe { CfRef::from_owned(val) }),
+            K_AX_ERROR_NO_VALUE | K_AX_ERROR_ATTRIBUTE_UNSUPPORTED | K_AX_ERROR_NOT_IMPLEMENTED => Some(None),
+            _ => None,
+        }
+    }
+    fn string(el: &CfRef, name: &str) -> Option<String> {
+        Some(Self::copy(el, name)?.and_then(|v| cf_to_string(v.as_ptr())).unwrap_or_default())
+    }
+    /// An element-list attribute that must be read for real (a missing value is a failure).
+    fn children_of(el: &CfRef, name: &str) -> Option<Vec<CfRef>> {
+        let value = Self::copy(el, name)??;
+        // A value that is not a list is a failed lookup too, never an empty one.
+        if unsafe { CFGetTypeID(value.as_ptr()) != CFArrayGetTypeID() } {
+            return None;
+        }
+        Some(cf_to_elements(value.as_ptr()))
+    }
+}
+
+impl SheetTree for LiveSheets {
+    type El = CfRef;
+    // Children and role must be read for real: a missing value there is a failed lookup.
+    fn children(&self, el: &CfRef) -> Option<Vec<CfRef>> {
+        Self::children_of(el, "AXChildren")
+    }
+    fn role(&self, el: &CfRef) -> Option<String> {
+        Self::copy(el, "AXRole")?.and_then(|v| cf_to_string(v.as_ptr()))
+    }
+    fn text(&self, el: &CfRef) -> Option<String> {
+        Self::string(el, "AXValue")
+    }
+    fn label(&self, el: &CfRef) -> Option<String> {
+        let title = Self::string(el, "AXTitle")?;
+        if !title.is_empty() {
+            return Some(title);
+        }
+        Self::string(el, "AXDescription")
+    }
+    // The window list must be read for real; a title may be missing (an untitled window).
+    fn windows(&self, app: &CfRef) -> Option<Vec<CfRef>> {
+        Self::children_of(app, "AXWindows")
+    }
+    fn title(&self, el: &CfRef) -> Option<String> {
+        Self::string(el, "AXTitle")
+    }
+}
+
+/// The read-only `modal` report of what blocks a window.
+fn modal_report(inspection: &ModalInspection<CfRef>) -> Value {
+    json!({
+        "texts": inspection.texts,
+        "buttons": inspection.buttons,
+        "dismissible": inspection.dismissible,
+    })
+}
+
+/// `modal` for a window that blocked with `modal_dialog_present` (only a sheet or dialog
+/// directly in it is described).
+fn modal_of(window: &CfRef) -> Option<Value> {
+    inspect_modal(&LiveSheets, window).map(|i| modal_report(&i))
+}
+
 struct ReadCtx {
     started: Instant,
     /// Stall deadline: pushed forward by [`ReadCtx::progress`] after every transcript row.
@@ -717,6 +945,8 @@ struct ReadCtx {
     optional_failures: HashMap<String, usize>,
     /// Add on-screen `frame`s ([x, y, w, h]) to row, text, image and button parts.
     collect_frames: bool,
+    /// What the target window's own sheet showed when a scan stopped at it.
+    modal: Option<Value>,
 }
 
 impl ReadCtx {
@@ -731,6 +961,7 @@ impl ReadCtx {
             text_bytes: 0,
             optional_failures: HashMap::new(),
             collect_frames: false,
+            modal: None,
         }
     }
 
@@ -871,6 +1102,15 @@ impl ReadCtx {
     }
 
     fn controls(&mut self, window: &CfRef) -> Result<(usize, Vec<CfRef>)> {
+        let found = self.controls_inner(window);
+        self.modal = match &found {
+            Err(KaxError::Blocked(r)) if r == "modal_dialog_present" => modal_of(window),
+            _ => None,
+        };
+        found
+    }
+
+    fn controls_inner(&mut self, window: &CfRef) -> Result<(usize, Vec<CfRef>)> {
         if !self.elements(window, "AXSheets")?.is_empty() {
             return Err(KaxError::blocked("modal_dialog_present"));
         }
@@ -1219,6 +1459,23 @@ struct ControlCtx {
     deadline: Instant,
     visits: usize,
     actions: Vec<Value>,
+    /// Room-list scroll moved by [`ControlCtx::reveal_room_row`] (restored when the control
+    /// call ends).
+    room_row_scroll: Option<RoomRowScroll>,
+    /// What the target window's own sheet showed when a check stopped at it.
+    modal: Option<Value>,
+    /// While closing with `dismissModal`: the window's one sheet is set aside in its checks.
+    skip_direct_modal: bool,
+}
+
+/// A room-list scroll the tool moved: the scroll bar, its value before, where the tool last put
+/// it (read right after setting, so an app correction counts), and whether the user moved it
+/// meanwhile.
+struct RoomRowScroll {
+    bar: CfRef,
+    original: f64,
+    expected: Option<f64>,
+    user_moved: bool,
 }
 
 impl ControlCtx {
@@ -1229,6 +1486,9 @@ impl ControlCtx {
             deadline: now + Duration::from_secs(8),
             visits: 0,
             actions: Vec::new(),
+            room_row_scroll: None,
+            modal: None,
+            skip_direct_modal: false,
         }
     }
 
@@ -1358,6 +1618,9 @@ impl ControlCtx {
         }
         let role = Self::string(el, "AXRole");
         if matches!(role.as_str(), "AXSheet" | "AXDialog") {
+            if self.skip_direct_modal && depth == 1 {
+                return Ok(Vec::new());
+            }
             return Err(KaxError::blocked("modal_dialog_present"));
         }
         // A popover below the scan root (e.g. the member list) is not part of the window's own
@@ -1392,6 +1655,15 @@ impl ControlCtx {
 
     /// The window's controls and whether it has a composer (`false`: one-way channel window).
     fn chat_window_shape(&mut self, window: &CfRef) -> Result<(Vec<CfRef>, bool)> {
+        let shape = self.chat_window_shape_inner(window);
+        self.modal = match &shape {
+            Err(KaxError::Blocked(r)) if r == "modal_dialog_present" => modal_of(window),
+            _ => None,
+        };
+        shape
+    }
+
+    fn chat_window_shape_inner(&mut self, window: &CfRef) -> Result<(Vec<CfRef>, bool)> {
         if !Self::elements(window, "AXSheets").is_empty() {
             return Err(KaxError::blocked("modal_dialog_present"));
         }
@@ -1937,13 +2209,118 @@ impl ControlCtx {
         None
     }
 
+    /// Scrolls the room list until the row with `AXIndex == index` is visible (a no-op when it
+    /// already is). The scroll position is remembered and put back by
+    /// [`ControlCtx::restore_room_row_scroll`] when the control call ends.
+    fn reveal_room_row(&mut self, main: &CfRef, index: i64) -> Result<()> {
+        let table = self.room_table(main)?;
+        let visible_rows =
+            |t: &CfRef| Self::attr(t, "AXVisibleRows").map(|v| cf_to_elements(v.as_ptr())).unwrap_or_default();
+        let total = Self::reported_row_count(&table)
+            .ok_or_else(|| KaxError::blocked("room_list_row_count_unavailable"))?;
+        if index < 0 || index as usize >= total {
+            return Err(KaxError::blocked("room_row_not_found"));
+        }
+        let shows = |rows: &[CfRef]| rows.iter().any(|r| Self::row_index(r) == Some(index));
+        let mut rows = visible_rows(&table);
+        if shows(&rows) {
+            return Ok(());
+        }
+        let bar = Self::room_scroll_bar(&table)
+            .ok_or_else(|| KaxError::blocked("room_list_scroll_unavailable"))?;
+        let original = Self::scroll_value(&bar)
+            .ok_or_else(|| KaxError::blocked("room_list_scroll_unavailable"))?;
+        if !Self::settable(&bar, "AXValue") {
+            return Err(KaxError::blocked("room_list_scroll_unavailable"));
+        }
+        self.room_row_scroll = Some(RoomRowScroll { bar: bar.clone(), original, expected: None, user_moved: false });
+        let page = rows.len().max(1);
+        let hidden = total.saturating_sub(page).max(1) as f64;
+        let mut value = room_row_scroll_value(index as usize, page, total);
+        let shown_indices =
+            |rows: &[CfRef]| rows.iter().filter_map(Self::row_index).collect::<Vec<i64>>();
+        // The first guess assumes equal row heights; correct it from the rows actually shown.
+        for _ in 0..4 {
+            let before = shown_indices(&rows);
+            if !Self::set_scroll_value(&bar, value) {
+                return Err(KaxError::blocked("room_list_scroll_failed"));
+            }
+            // Where the tool put the list: the value read right away (measured: it holds the set
+            // value; a correction the app makes would show here), else the target.
+            let expected = Self::scroll_value(&bar).unwrap_or(value);
+            if let Some(slot) = self.room_row_scroll.as_mut() {
+                slot.expected = Some(expected);
+            }
+            // Wait until the target row shows, or the shown rows have moved off the previous set
+            // and then held still for 100 ms (the list settled elsewhere: correct right away).
+            let wait_until = self.deadline.min(Instant::now() + Duration::from_millis(1000));
+            let mut current = shown_indices(&rows);
+            let mut stable_since = Instant::now();
+            loop {
+                std::thread::sleep(Duration::from_millis(20));
+                rows = visible_rows(&table);
+                let now_shown = shown_indices(&rows);
+                if now_shown != current {
+                    current = now_shown;
+                    stable_since = Instant::now();
+                }
+                if shows(&rows)
+                    || Instant::now() >= wait_until
+                    || (current != before && stable_since.elapsed() >= Duration::from_millis(100))
+                {
+                    break;
+                }
+            }
+            if room_scroll_moved_by_user(expected, Self::scroll_value(&bar)) {
+                // The user scrolled the list while the tool waited: stop moving it, and leave
+                // it where the user put it.
+                if let Some(slot) = self.room_row_scroll.as_mut() {
+                    slot.user_moved = true;
+                }
+                return Err(KaxError::blocked("room_list_moved_by_user"));
+            }
+            if shows(&rows) {
+                return Ok(());
+            }
+            let shown: Vec<i64> = rows.iter().filter_map(Self::row_index).collect();
+            let (Some(&lo), Some(&hi)) = (shown.iter().min(), shown.iter().max()) else {
+                continue;
+            };
+            let half = page as f64 / 2.0;
+            value = if index < lo {
+                (value - ((lo - index) as f64 + half) / hidden).max(0.0)
+            } else {
+                (value + ((index - hi) as f64 + half) / hidden).min(1.0)
+            };
+        }
+        Err(KaxError::blocked("room_row_not_revealed"))
+    }
+
+    /// Puts back a scroll moved by [`ControlCtx::reveal_room_row`] unless the user scrolled the
+    /// list meanwhile. Returns whether the position is the original one (`None`: nothing moved).
+    fn restore_room_row_scroll(&mut self) -> Option<bool> {
+        let slot = self.room_row_scroll.take()?;
+        let current = Self::scroll_value(&slot.bar);
+        let restored = room_scroll_should_restore(slot.user_moved, slot.expected, current)
+            && Self::set_scroll_value(&slot.bar, slot.original);
+        self.actions.push(json!({"action": "AXValue(roomListScroll)", "restored": restored}));
+        Some(restored)
+    }
+
     /// Reads the whole room list by moving its scroll bar a page at a time from the top and
     /// collecting each page's visible rows (cheap, unlike off-screen `AXRows` children), then
     /// puts the scroll bar back where it was unless the user moved it meanwhile.
     ///
     /// Rows are told apart by `AXIndex`. A call that runs out of time returns what it has with
     /// `stopReason="tool_call_time_limit"`; the scroll position is restored in every case.
-    fn room_entries_scrolled(&mut self, main: &CfRef, limit: usize) -> Result<Map<String, Value>> {
+    /// With `names_only`, each item is just `name` and `rowIndex` (no descendant walk for the
+    /// preview and badges): enough for `open_room` to find a room in long search results.
+    fn room_entries_scrolled(
+        &mut self,
+        main: &CfRef,
+        limit: usize,
+        names_only: bool,
+    ) -> Result<Map<String, Value>> {
         let table = self.room_table(main)?;
         let visible_rows =
             |t: &CfRef| Self::attr(t, "AXVisibleRows").map(|v| cf_to_elements(v.as_ptr())).unwrap_or_default();
@@ -2026,8 +2403,11 @@ impl ControlCtx {
                     if entries.contains_key(&index) {
                         continue;
                     }
-                    match self.room_entry(row, pos, false) {
-                        Ok(Some((_, info))) => {
+                    match self.room_entry(row, pos, names_only) {
+                        Ok(Some((_, mut info))) => {
+                            if names_only {
+                                info["rowIndex"] = json!(index);
+                            }
                             if index == 0 && first_top.is_none() {
                                 first_top =
                                     info.get("name").and_then(|v| v.as_str()).map(str::to_string);
@@ -2104,12 +2484,49 @@ impl ControlCtx {
     /// Closes the exact chat window titled `title`. A composer with text blocks the close
     /// (`existing_draft_preserved`). A window without a composer (one-way channel window) has no
     /// draft to lose and is closed as is; several composers still block.
-    fn close_window(&mut self, application: &CfRef, title: &str) -> Result<Map<String, Value>> {
+    fn close_window(
+        &mut self,
+        application: &CfRef,
+        title: &str,
+        dismiss_modal: Option<&str>,
+    ) -> Result<Map<String, Value>> {
         let target = Self::titled_window(application, title)?;
-        if !Self::elements(&target, "AXSheets").is_empty() {
-            return Err(KaxError::blocked("modal_dialog_present"));
+        let inspection = inspect_modal(&LiveSheets, &target);
+        self.modal = None;
+        let blocked_by_modal = |ctx: &mut Self, reason: &str| {
+            ctx.modal = inspection.as_ref().map(modal_report);
+            KaxError::blocked(reason)
+        };
+        // `dismissModal` presses the window's sheet only when it is the one simple kind (one
+        // sheet, one button, nothing else taking input, every lookup succeeded) and the caller
+        // named that button exactly; otherwise nothing is pressed.
+        let dismiss_button = match (dismiss_modal, &inspection) {
+            (Some(label), Some(found)) => {
+                if !found.dismissible {
+                    return Err(blocked_by_modal(self, "modal_not_dismissible"));
+                }
+                if found.buttons.first().map(String::as_str) != Some(label) {
+                    return Err(blocked_by_modal(self, "modal_label_mismatch"));
+                }
+                found.button.clone()
+            }
+            _ => None,
+        };
+        let sheets = Self::elements(&target, "AXSheets");
+        if !(sheets.is_empty() || (dismiss_button.is_some() && sheets.len() == 1)) {
+            return Err(blocked_by_modal(self, "modal_dialog_present"));
         }
-        let nodes = self.nodes(&target, false, 0)?;
+        // The usual checks first (with that one sheet set aside); the button is pressed only
+        // right before closing.
+        self.skip_direct_modal = dismiss_button.is_some();
+        let checked = self.nodes(&target, false, 0);
+        self.skip_direct_modal = false;
+        let nodes = match checked {
+            Err(KaxError::Blocked(r)) if r == "modal_dialog_present" => {
+                return Err(blocked_by_modal(self, "modal_dialog_present"));
+            }
+            other => other?,
+        };
         let (composers, other_text_areas): (Vec<&CfRef>, Vec<&CfRef>) = nodes
             .iter()
             .filter(|n| Self::string(n, "AXRole") == "AXTextArea")
@@ -2135,18 +2552,67 @@ impl ControlCtx {
         }
         let close = Self::attr(&target, "AXCloseButton")
             .ok_or_else(|| KaxError::blocked("close_button_unavailable"))?;
+        let dismissed = dismiss_button.is_some();
+        if dismissed {
+            // Read the sheet again right before pressing: press only the same simple sheet the
+            // label was checked against, and its button as read now.
+            let Some(before) = inspection.as_ref() else {
+                return Err(KaxError::blocked("modal_changed_before_press"));
+            };
+            let button = match button_to_press(&LiveSheets, &target, before) {
+                Ok(button) => button,
+                Err(now) => {
+                    // No `modal` here means the sheet went away on its own.
+                    self.modal = now.as_ref().map(modal_report);
+                    return Err(KaxError::blocked("modal_changed_before_press"));
+                }
+            };
+            self.act(&button, "AXPress")?;
+            // Gone only when the window's children were read and no sheet is among them. A
+            // window that closed itself on the press is done.
+            let until = self.deadline.min(Instant::now() + Duration::from_millis(1500));
+            loop {
+                if modal_gone(&LiveSheets, &target) == Some(true) {
+                    break;
+                }
+                if window_gone(&LiveSheets, application, title) {
+                    let mut m = Map::new();
+                    m.insert("status".to_string(), json!("ok"));
+                    m.insert("windowTitle".to_string(), json!(title));
+                    m.insert("alreadyClosed".to_string(), json!(true));
+                    m.insert("modalDismissed".to_string(), json!(true));
+                    return Ok(m);
+                }
+                if Instant::now() >= until {
+                    // The button was pressed (see `actions`); report what the window shows now.
+                    self.modal = modal_of(&target);
+                    return Err(KaxError::blocked("modal_dismiss_not_confirmed"));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
         self.act(&close, "AXPress")?;
         let until = self.deadline.min(Instant::now() + Duration::from_millis(1500));
         while Instant::now() < until {
-            if !Self::elements(application, "AXWindows")
-                .iter()
-                .any(|w| Self::string(w, "AXTitle") == title)
-            {
+            // After a sheet was dismissed the close is confirmed strictly (a failed lookup is not
+            // closed), since the result also claims the dismissal; a plain close is as before.
+            let gone = if dismissed {
+                window_gone(&LiveSheets, application, title)
+            } else {
+                !Self::elements(application, "AXWindows")
+                    .iter()
+                    .any(|w| Self::string(w, "AXTitle") == title)
+            };
+            if gone {
                 let mut m = Map::new();
                 m.insert("status".to_string(), json!("ok"));
                 m.insert("windowTitle".to_string(), json!(title));
                 m.insert("alreadyClosed".to_string(), json!(false));
                 m.insert("hadComposer".to_string(), json!(!composers.is_empty()));
+                if dismiss_modal.is_some() {
+                    // false: there was no sheet to dismiss; the window closed as usual.
+                    m.insert("modalDismissed".to_string(), json!(dismissed));
+                }
                 return Ok(m);
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -2170,7 +2636,8 @@ impl ControlCtx {
                 .and_then(|v| v.as_u64())
                 .filter(|l| (1..=MAX_ROOM_SCROLL_LIMIT as u64).contains(l))
                 .ok_or_else(|| KaxError::blocked("invalid_control_request"))?;
-            let mut m = self.room_entries_scrolled(main, limit as usize)?;
+            let names_only = args.get("namesOnly") == Some(&Value::Bool(true));
+            let mut m = self.room_entries_scrolled(main, limit as usize, names_only)?;
             m.insert("searchQuery".to_string(), json!(search_query));
             m.insert("searchOpen".to_string(), json!(search_open));
             return Ok(m);
@@ -2819,6 +3286,606 @@ static VERIFIED_SELF_WINDOWS: OnceLock<Mutex<HashMap<String, VerifiedSelfWindow>
     OnceLock::new();
 static VERIFIED_SELF_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Accessibility descriptions of the profile thumbnail button in a Friends list cell.
+/// How deep [`LiveFriendUi::overlays`] looks into the main window (deeper is an error).
+const OVERLAY_SCAN_DEPTH: usize = 30;
+const FRIEND_PROFILE_LABELS: &[&str] = &["프로필", "Profile"];
+
+/// Whole-call deadline of `open_friend_chat` (also `friends` and `friend_avatar`): pane switches, the search reload (up to 3 s), the
+/// menu and the new chat window (up to 4 s) do not fit the usual 8 s control budget.
+const FRIEND_CHAT_DEADLINE: Duration = Duration::from_secs(20);
+/// Whole-call deadline of `friends`: the whole list is read row by row (about 20 ms a row) and
+/// its ends read again.
+const FRIENDS_LIST_DEADLINE: Duration = Duration::from_secs(50);
+/// Budget of the clean-up (menu, Friends search, pane) after the flow, whatever happened: putting
+/// back a query whose results equal this call's goes through an empty query (up to ~10 s).
+const FRIEND_CHAT_CLEANUP: Duration = Duration::from_secs(15);
+
+/// The live app for [`open_friend_chat_flow`], built on [`ControlCtx`]'s pane, search and focus
+/// helpers (the same ones the room list and the self-chat path use).
+struct LiveFriendUi<'a> {
+    ctx: &'a mut ControlCtx,
+    app: CfRef,
+    pid: i32,
+}
+
+impl LiveFriendUi<'_> {
+    fn main(&self) -> Result<CfRef> {
+        ControlCtx::main_window(&self.app)
+    }
+
+    fn children_with_role(el: &CfRef, role: &str) -> Vec<CfRef> {
+        ControlCtx::elements(el, "AXChildren")
+            .into_iter()
+            .filter(|c| ControlCtx::string(c, "AXRole") == role)
+            .collect()
+    }
+
+    /// `Ok(None)` when the element has no such attribute or no value; any other failure is an
+    /// error, so a failed read is never taken for "nothing there".
+    fn strict_attr(el: &CfRef, name: &str, unreadable: &str) -> Result<Option<CfRef>> {
+        let attr = cf_string(name);
+        let mut val: CFTypeRef = std::ptr::null();
+        let rc = unsafe { AXUIElementCopyAttributeValue(el.as_ptr(), attr.as_ptr(), &mut val) };
+        match rc {
+            K_AX_ERROR_SUCCESS => Ok(unsafe { CfRef::from_owned(val) }),
+            K_AX_ERROR_ATTRIBUTE_UNSUPPORTED | K_AX_ERROR_NO_VALUE | K_AX_ERROR_NOT_IMPLEMENTED => Ok(None),
+            _ => Err(KaxError::blocked(unreadable)),
+        }
+    }
+
+    /// `AXChildren`, an error when the read fails (a missing attribute is no children).
+    fn strict_children(el: &CfRef) -> Result<Vec<CfRef>> {
+        Ok(Self::strict_attr(el, "AXChildren", "friend_rows_unavailable")?
+            .map(|v| cf_to_elements(v.as_ptr()))
+            .unwrap_or_default())
+    }
+
+    /// The element's action names, an error when they cannot be read.
+    fn strict_actions(el: &CfRef) -> Result<Vec<String>> {
+        let mut arr: CFArrayRef = std::ptr::null();
+        let rc = unsafe { AXUIElementCopyActionNames(el.as_ptr(), &mut arr) };
+        if rc != K_AX_ERROR_SUCCESS || arr.is_null() {
+            return Err(KaxError::blocked("friend_rows_unavailable"));
+        }
+        let guard = CfRef(arr);
+        Ok(cf_to_strings(guard.as_ptr()))
+    }
+
+    /// Popovers and menus shown in the main window (a profile popover, a context menu): they
+    /// could cover the thumbnail the capture crops. Web areas (the ad) are not entered. Every
+    /// role and child list must be read, within [`OVERLAY_SCAN_DEPTH`] levels: a part that was not
+    /// looked at could hold a popover (`friend_avatar_overlay_unknown`).
+    fn overlays(&mut self, el: &CfRef, depth: usize, found: &mut usize) -> Result<()> {
+        const UNKNOWN: &str = "friend_avatar_overlay_unknown";
+        self.ctx.visits += 1;
+        self.ctx.check()?;
+        if depth > OVERLAY_SCAN_DEPTH {
+            return Err(KaxError::blocked(UNKNOWN));
+        }
+        match Self::strict_string(el, "AXRole", UNKNOWN)?.as_str() {
+            "AXPopover" | "AXMenu" | "AXSheet" | "AXDialog" => {
+                *found += 1;
+                return Ok(());
+            }
+            "AXWebArea" => return Ok(()),
+            "" => return Err(KaxError::blocked(UNKNOWN)),
+            _ => {}
+        }
+        let children = Self::strict_attr(el, "AXChildren", UNKNOWN)?
+            .map(|v| cf_to_elements(v.as_ptr()))
+            .unwrap_or_default();
+        for child in children {
+            self.overlays(&child, depth + 1, found)?;
+        }
+        Ok(())
+    }
+
+    /// The Friends list (the main window's only outline).
+    fn friend_outline(&mut self) -> Result<CfRef> {
+        let main = self.main()?;
+        let mut outlines: Vec<CfRef> = self
+            .ctx
+            .nodes(&main, false, 0)?
+            .into_iter()
+            .filter(|n| ControlCtx::string(n, "AXRole") == "AXOutline")
+            .collect();
+        if outlines.len() != 1 {
+            return Err(KaxError::blocked("friend_list_not_unique"));
+        }
+        Ok(outlines.remove(0))
+    }
+
+    fn strict_string(el: &CfRef, name: &str, unreadable: &str) -> Result<String> {
+        match Self::strict_attr(el, name, unreadable)? {
+            None => Ok(String::new()),
+            Some(v) => cf_to_string(v.as_ptr()).ok_or_else(|| KaxError::blocked(unreadable)),
+        }
+    }
+
+    /// The text fields of the main window outside its lists, with every role and child list
+    /// read successfully: "no search field" must mean the search is closed, not that a part of
+    /// the header could not be read (then the open query would be overwritten and lost).
+    fn strict_text_fields(&mut self, el: &CfRef, depth: usize, out: &mut Vec<CfRef>) -> Result<()> {
+        const UNREADABLE: &str = "search_field_state_unreadable";
+        self.ctx.visits += 1;
+        self.ctx.check()?;
+        if depth >= 20 {
+            return Err(KaxError::blocked("accessibility_tree_depth"));
+        }
+        // Every element has a role: an empty one is a failed read, not "something else".
+        let role = Self::strict_string(el, "AXRole", UNREADABLE)?;
+        if role.is_empty() {
+            return Err(KaxError::blocked(UNREADABLE));
+        }
+        match role.as_str() {
+            "AXSheet" | "AXDialog" => return Err(KaxError::blocked("modal_dialog_present")),
+            "AXPopover" if depth > 0 => return Ok(()),
+            "AXTextField" | "AXSearchField" => {
+                out.push(el.clone());
+                return Ok(());
+            }
+            "AXTable" | "AXOutline" | "AXRow" | "AXCell" => return Ok(()),
+            _ => {}
+        }
+        let children = Self::strict_attr(el, "AXChildren", UNREADABLE)?
+            .map(|v| cf_to_elements(v.as_ptr()))
+            .unwrap_or_default();
+        for child in children {
+            self.strict_text_fields(&child, depth + 1, out)?;
+        }
+        Ok(())
+    }
+}
+
+impl FriendChatUi for LiveFriendUi<'_> {
+    type El = CfRef;
+
+    fn windows(&mut self) -> Result<Vec<CfRef>> {
+        // A failed read is not "no windows": a window that appeared must never go unseen. The
+        // read fails for a moment while a window is closing, so it is tried a few times.
+        for attempt in 0..6 {
+            if let Ok(Some(list)) = Self::strict_attr(&self.app, "AXWindows", "windows_unavailable") {
+                return Ok(cf_to_elements(list.as_ptr()));
+            }
+            if attempt < 5 {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        Err(KaxError::blocked("windows_unavailable"))
+    }
+
+    fn is_main(&mut self, window: &CfRef) -> bool {
+        ControlCtx::string(window, "AXIdentifier") == "Main Window"
+    }
+
+    fn title(&mut self, window: &CfRef) -> Result<String> {
+        Self::strict_string(window, "AXTitle", "window_title_unavailable")
+    }
+
+    fn same(&self, a: &CfRef, b: &CfRef) -> bool {
+        ax_equal(a, b)
+    }
+
+    fn current_pane(&mut self) -> Option<Pane> {
+        let main = self.main().ok()?;
+        [Pane::Friends, Pane::Chats, Pane::More]
+            .into_iter()
+            .find(|p| ControlCtx::pane_matches(&main, p.labels()))
+    }
+
+    fn switch_pane(&mut self, pane: Pane) -> Result<()> {
+        let (unavailable, not_unique, not_observed) = match pane {
+            Pane::Friends => ("friends_menu_unavailable", "friends_menu_not_unique", "friends_pane_not_observed"),
+            Pane::Chats => ("chats_menu_unavailable", "chats_menu_not_unique", "chats_pane_not_observed"),
+            Pane::More => ("more_menu_unavailable", "more_menu_not_unique", "more_pane_not_observed"),
+        };
+        self.ctx
+            .ensure_pane(&self.app, pane.labels(), unavailable, not_unique, not_observed)
+            .map(|_| ())
+    }
+
+    fn search_fields(&mut self) -> Result<Vec<CfRef>> {
+        let main = self.main()?;
+        let mut out = Vec::new();
+        self.strict_text_fields(&main, 0, &mut out)?;
+        Ok(out)
+    }
+
+    fn field_value(&mut self, field: &CfRef) -> Result<String> {
+        // An empty field has no value; any other failure must not read as an empty query.
+        let attr = cf_string("AXValue");
+        let mut val: CFTypeRef = std::ptr::null();
+        let rc = unsafe { AXUIElementCopyAttributeValue(field.as_ptr(), attr.as_ptr(), &mut val) };
+        if rc == K_AX_ERROR_NO_VALUE {
+            return Ok(String::new());
+        }
+        let unavailable = || KaxError::blocked("search_value_unavailable");
+        if rc != K_AX_ERROR_SUCCESS {
+            return Err(unavailable());
+        }
+        let guard = unsafe { CfRef::from_owned(val) }.ok_or_else(unavailable)?;
+        cf_to_string(guard.as_ptr()).ok_or_else(unavailable)
+    }
+
+    fn open_search(&mut self) -> Result<(CfRef, bool)> {
+        let mut fields = self.search_fields()?;
+        if fields.len() == 1 {
+            return Ok((fields.remove(0), false));
+        }
+        if !fields.is_empty() {
+            return Err(KaxError::blocked("search_field_not_unique"));
+        }
+        let main = self.main()?;
+        let buttons: Vec<CfRef> = self
+            .ctx
+            .nodes(&main, false, 0)?
+            .into_iter()
+            .filter(|n| {
+                ControlCtx::string(n, "AXRole") == "AXButton"
+                    && matches!(ControlCtx::string(n, "AXDescription").as_str(), "검색" | "Search")
+            })
+            .collect();
+        if buttons.len() != 1 {
+            return Err(KaxError::blocked("search_button_not_unique"));
+        }
+        self.ctx.act(&buttons[0], "AXPress")?;
+        let until = Instant::now() + Duration::from_secs(1);
+        loop {
+            let mut fields = self.search_fields()?;
+            if fields.len() == 1 {
+                return Ok((fields.remove(0), true));
+            }
+            if fields.len() > 1 || Instant::now() >= until {
+                return Err(KaxError::blocked("search_field_not_unique"));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn set_search(&mut self, field: &CfRef, value: &str) -> Result<()> {
+        self.ctx.set_search_value(field, value)?;
+        if ControlCtx::action_names(field).iter().any(|a| a == "AXConfirm") {
+            self.ctx.act(field, "AXConfirm")?;
+        }
+        Ok(())
+    }
+
+    fn close_search(&mut self) -> Result<()> {
+        let main = self.main()?;
+        self.ctx.close_room_search(&main)
+    }
+
+    fn friend_rows(&mut self) -> Result<Vec<CfRef>> {
+        let outline = self.friend_outline()?;
+        // Count first: a huge list is not copied, and a failed copy is not an empty list.
+        let count = ControlCtx::reported_row_count(&outline)
+            .ok_or_else(|| KaxError::blocked("friend_rows_unavailable"))?;
+        if count > MAX_FRIEND_ROWS {
+            return Err(KaxError::blocked("friend_list_limit"));
+        }
+        let rows = ControlCtx::elements(&outline, "AXRows");
+        if rows.len() != count {
+            return Err(KaxError::blocked("friend_rows_unavailable"));
+        }
+        Ok(rows)
+    }
+
+    fn friend_row_sample(&mut self, n: usize) -> Result<(usize, Vec<CfRef>)> {
+        let unavailable = || KaxError::blocked("friend_rows_unavailable");
+        let outline = self.friend_outline()?;
+        let count = ControlCtx::reported_row_count(&outline).ok_or_else(unavailable)?;
+        let want = count.min(n);
+        if want == 0 {
+            return Ok((count, Vec::new()));
+        }
+        // Only the first rows are copied, also from a list of thousands.
+        let attr = cf_string("AXRows");
+        let mut val: CFArrayRef = std::ptr::null();
+        let rc = unsafe {
+            AXUIElementCopyAttributeValues(outline.as_ptr(), attr.as_ptr(), 0, want as CFIndex, &mut val)
+        };
+        if rc != K_AX_ERROR_SUCCESS || val.is_null() {
+            return Err(unavailable());
+        }
+        let rows = cf_to_elements(CfRef(val).as_ptr());
+        if rows.len() != want {
+            return Err(unavailable());
+        }
+        Ok((count, rows))
+    }
+
+    fn row_signature(&mut self, row: &CfRef) -> Result<String> {
+        const UNREADABLE: &str = "friend_rows_unavailable";
+        let level = Self::strict_attr(row, "AXDisclosureLevel", UNREADABLE)?
+            .and_then(|v| cf_to_i64(v.as_ptr()))
+            .ok_or_else(|| KaxError::blocked(UNREADABLE))?;
+        let mut out = format!("{level}:");
+        let children = Self::strict_attr(row, "AXChildren", UNREADABLE)?
+            .map(|v| cf_to_elements(v.as_ptr()))
+            .unwrap_or_default();
+        for cell in children {
+            let labels = Self::strict_attr(&cell, "AXChildren", UNREADABLE)?
+                .map(|v| cf_to_elements(v.as_ptr()))
+                .unwrap_or_default();
+            for label in labels {
+                if Self::strict_string(&label, "AXIdentifier", UNREADABLE)? == FRIEND_DISPLAY_NAME_ID {
+                    // A friend always has a name: an empty one is a read that did not work.
+                    let name = Self::strict_string(&label, "AXValue", UNREADABLE)?;
+                    if name.is_empty() {
+                        return Err(KaxError::blocked(UNREADABLE));
+                    }
+                    out.push_str(&name);
+                    out.push('|');
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn row_level(&mut self, row: &CfRef) -> Option<i64> {
+        ControlCtx::attr(row, "AXDisclosureLevel").and_then(|v| cf_to_i64(v.as_ptr()))
+    }
+
+    fn cells(&mut self, row: &CfRef) -> Vec<CfRef> {
+        Self::children_with_role(row, "AXCell")
+    }
+
+    fn display_names(&mut self, cell: &CfRef) -> Vec<String> {
+        Self::children_with_role(cell, "AXStaticText")
+            .into_iter()
+            .filter(|t| ControlCtx::string(t, "AXIdentifier") == FRIEND_DISPLAY_NAME_ID)
+            .map(|t| ControlCtx::string(&t, "AXValue"))
+            // A failed read is "", never a name: leaving it out marks the row unreadable.
+            .filter(|n| !n.is_empty())
+            .collect()
+    }
+
+    fn actions(&mut self, el: &CfRef) -> Vec<String> {
+        ControlCtx::action_names(el)
+    }
+
+    fn menus(&mut self, cell: &CfRef) -> Vec<CfRef> {
+        Self::children_with_role(cell, "AXMenu")
+    }
+
+    fn menu_shown(&mut self, menu: &CfRef) -> bool {
+        // A closed context menu's element stays alive (role, children and parent still read) but
+        // has no visible items. Only a read that worked and is empty counts as closed.
+        match Self::strict_attr(menu, "AXVisibleChildren", "menu_state_unreadable") {
+            Ok(Some(v)) => !cf_to_elements(v.as_ptr()).is_empty(),
+            _ => true,
+        }
+    }
+
+    fn menu_items(&mut self, menu: &CfRef) -> Vec<(CfRef, String, bool)> {
+        Self::children_with_role(menu, "AXMenuItem")
+            .into_iter()
+            .map(|item| {
+                let title = ControlCtx::string(&item, "AXTitle");
+                let enabled = ControlCtx::attr(&item, "AXEnabled").and_then(|v| cf_to_bool(v.as_ptr())) == Some(true);
+                (item, title, enabled)
+            })
+            .collect()
+    }
+
+    fn perform(&mut self, el: &CfRef, action: &str) -> Result<()> {
+        self.ctx.act(el, action)?;
+        let rc = self.ctx.actions.last().and_then(|a| a.get("result")).and_then(|v| v.as_i64());
+        if rc != Some(K_AX_ERROR_SUCCESS as i64) {
+            return Err(KaxError::blocked("ax_action_failed"));
+        }
+        Ok(())
+    }
+
+    fn focus_main(&mut self) -> Result<()> {
+        let main = self.main()?;
+        self.ctx.focus_main_for_self_menu(&self.app, &main).map(|_| ())
+    }
+
+    fn focused_window(&mut self) -> Option<CfRef> {
+        // Only the focused window: the main window is not evidence that a window took the focus.
+        ControlCtx::attr(&self.app, "AXFocusedWindow")
+    }
+
+    fn has_composer(&mut self, window: &CfRef) -> Result<bool> {
+        self.ctx.chat_window_shape(window).map(|(_, c)| c)
+    }
+
+    fn budget(&mut self) -> Result<()> {
+        self.ctx.visits += 1;
+        self.ctx.check()
+    }
+
+    fn begin_cleanup(&mut self) {
+        // Clean-up gets its own small budget, also after the call's budget ran out.
+        self.ctx.deadline = self.ctx.deadline.max(Instant::now() + FRIEND_CHAT_CLEANUP);
+        self.ctx.visits = 0;
+    }
+
+    fn row_facts(&mut self, row: &CfRef) -> FriendRowFacts {
+        // Every read is checked: a failed read marks the row unreliable instead of making a
+        // friend look like a summary row (no menu) or an empty row (no labels).
+        const UNREADABLE: &str = "friend_rows_unavailable";
+        let mut facts = FriendRowFacts::default();
+        let mut read = || -> Result<()> {
+            facts.level = Some(
+                Self::strict_attr(row, "AXDisclosureLevel", UNREADABLE)?
+                    .and_then(|v| cf_to_i64(v.as_ptr()))
+                    .ok_or_else(|| KaxError::blocked(UNREADABLE))?,
+            );
+            let mut cells = Vec::new();
+            for child in Self::strict_children(row)? {
+                match Self::strict_string(&child, "AXRole", UNREADABLE)?.as_str() {
+                    "AXCell" => cells.push(child),
+                    // A child without a role could be the cell: the row cannot be told.
+                    "" => return Err(KaxError::blocked(UNREADABLE)),
+                    _ => {}
+                }
+            }
+            facts.cells = cells.len();
+            let [cell] = cells.as_slice() else {
+                return Ok(());
+            };
+            facts.has_menu = Self::strict_actions(cell)?.iter().any(|a| a == "AXShowMenu");
+            for child in Self::strict_children(cell)? {
+                match Self::strict_string(&child, "AXRole", UNREADABLE)?.as_str() {
+                    "AXStaticText" => {
+                        let id = Self::strict_string(&child, "AXIdentifier", UNREADABLE)?;
+                        // A label without a value reads as "" (a name label then counts without
+                        // a name: unreadable).
+                        let value = Self::strict_string(&child, "AXValue", UNREADABLE)?;
+                        if id == FRIEND_DISPLAY_NAME_ID {
+                            facts.name_labels += 1;
+                            if !value.is_empty() {
+                                facts.names.push(value);
+                            }
+                        } else if id == FRIEND_STATUS_MESSAGE_ID {
+                            facts.status_message = (!value.is_empty()).then_some(value);
+                        } else {
+                            facts.texts.push(value);
+                        }
+                    }
+                    "AXScrollArea" | "AXList" => facts.has_nested_list = true,
+                    "" => return Err(KaxError::blocked(UNREADABLE)),
+                    _ => {}
+                }
+            }
+            Ok(())
+        };
+        if read().is_err() {
+            facts.unreliable = true;
+        }
+        facts
+    }
+
+    fn list_scroll(&mut self) -> Option<f64> {
+        let outline = self.friend_outline().ok()?;
+        ControlCtx::room_scroll_bar(&outline).and_then(|bar| ControlCtx::scroll_value(&bar))
+    }
+
+    fn set_list_scroll(&mut self, value: f64) -> Result<()> {
+        let outline = self.friend_outline()?;
+        let bar = ControlCtx::room_scroll_bar(&outline)
+            .ok_or_else(|| KaxError::blocked("friend_list_scroll_unavailable"))?;
+        self.ctx.check()?;
+        let ok = ControlCtx::set_scroll_value(&bar, value);
+        self.ctx
+            .actions
+            .push(json!({"action": "AXValue(friendListScrollRestore)", "result": if ok { 0 } else { -1 }}));
+        if !ok {
+            return Err(KaxError::blocked("friend_list_scroll_failed"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        Ok(())
+    }
+
+    fn capture_friend_avatar(&mut self, cell: &CfRef) -> Result<Map<String, Value>> {
+        let rect_of = |el: &CfRef| {
+            ControlCtx::frame(el).map(|f| CGRect {
+                origin: CGPoint { x: f.x, y: f.y },
+                size: CGSize { width: f.w, height: f.h },
+            })
+        };
+        let thumbnail = || -> Result<(CfRef, CGRect)> {
+            let buttons: Vec<CfRef> = Self::children_with_role(cell, "AXButton")
+                .into_iter()
+                .filter(|b| FRIEND_PROFILE_LABELS.contains(&ControlCtx::string(b, "AXDescription").as_str()))
+                .collect();
+            let [button] = buttons.as_slice() else {
+                return Err(KaxError::blocked("friend_avatar_not_unique"));
+            };
+            let rect = rect_of(button).ok_or_else(|| KaxError::blocked("friend_avatar_geometry_unavailable"))?;
+            // A list thumbnail is a small square (40 pt on KakaoTalk Mac 26.x).
+            if rect.size.width < 16.0
+                || rect.size.width > 120.0
+                || (rect.size.width - rect.size.height).abs() > 4.0
+            {
+                return Err(KaxError::blocked("friend_avatar_layout_unknown"));
+            }
+            Ok((button.clone(), rect))
+        };
+        let (button, rect) = thumbnail()?;
+        let outline = self.friend_outline()?;
+        let viewport = ControlCtx::attr(&outline, "AXParent")
+            .filter(|p| ControlCtx::string(p, "AXRole") == "AXScrollArea")
+            .and_then(|p| rect_of(&p))
+            .ok_or_else(|| KaxError::blocked("friend_list_geometry_unavailable"))?;
+        if !viewport.contains(&rect) {
+            return Err(KaxError::blocked("friend_avatar_not_visible"));
+        }
+        // Nothing may be shown over the list (a profile popover, a menu, a sheet).
+        let main = self.main()?;
+        let mut overlays = 0;
+        self.overlays(&main, 0, &mut overlays)?;
+        if overlays > 0 {
+            return Err(KaxError::blocked("friend_avatar_obscured"));
+        }
+        if !attachment_capture_available() {
+            return Err(KaxError::blocked("friend_avatar_requires_macos14_2"));
+        }
+        if unsafe { CGPreflightScreenCaptureAccess() } == 0 {
+            return Err(KaxError::blocked("screen_recording_permission_required"));
+        }
+        let title = Self::strict_string(&main, "AXTitle", "window_title_unavailable")?;
+        // A thumbnail may still be loading right after the search: take it once two captures a
+        // moment apart are the same picture.
+        let mut previous: Option<Vec<u8>> = None;
+        let mut stable = None;
+        for _ in 0..5 {
+            self.ctx.check()?;
+            let crop = capture_window_crop(self.pid, &title, rect, "friend_avatar")?;
+            let png = encode_cgimage_png(crop.as_ptr())?;
+            let size = unsafe { (CGImageGetWidth(crop.as_ptr()), CGImageGetHeight(crop.as_ptr())) };
+            if previous.as_ref() == Some(&png) {
+                stable = Some((png, size));
+                break;
+            }
+            previous = Some(png);
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let Some((png, (width, height))) = stable else {
+            return Err(KaxError::blocked("friend_avatar_not_stable"));
+        };
+        // The same thumbnail element must still be in the same place, still uncovered.
+        let (button_now, rect_now) = thumbnail()?;
+        if !ax_equal(&button_now, &button) || rect_now != rect {
+            return Err(KaxError::blocked("friend_avatar_changed_during_capture"));
+        }
+        let mut overlays = 0;
+        self.overlays(&main, 0, &mut overlays)?;
+        if overlays > 0 {
+            return Err(KaxError::blocked("friend_avatar_obscured"));
+        }
+        let mut m = Map::new();
+        m.insert("imageSource".to_string(), json!("friends_list_thumbnail_crop"));
+        m.insert("originalImage".to_string(), json!(false));
+        m.insert("width".to_string(), json!(width));
+        m.insert("height".to_string(), json!(height));
+        m.insert("pointSize".to_string(), json!([rect.size.width, rect.size.height]));
+        m.insert(
+            "imageBase64".to_string(),
+            json!(base64::engine::general_purpose::STANDARD.encode(&png)),
+        );
+        Ok(m)
+    }
+
+    fn raise(&mut self, window: &CfRef) -> Result<()> {
+        if ControlCtx::action_names(window).iter().any(|a| a == "AXRaise") {
+            self.ctx.act(window, "AXRaise")?;
+        }
+        Ok(())
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn pause(&mut self) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn register_verified_self_window(pid: i32, title: &str, window: CfRef) -> String {
     let seq = VERIFIED_SELF_SEQ.fetch_add(1, Ordering::Relaxed);
     let token = format!("macos-self-ax:{pid}:{seq}");
@@ -2989,6 +4056,169 @@ impl MacosAxDriver {
         Ok((window, tables))
     }
 
+    /// The date of the topmost loaded date separator: the first rows are scanned down in small
+    /// chunks until one shows (the top rows may start partway through a day), up to
+    /// [`OLDEST_DATE_SCAN_ROWS`] rows. `None` when no separator shows, a read fails or the scan
+    /// runs out of its own budget ([`optional_scan_may_continue`]). Each row restarts the stall
+    /// timer like a transcript row; the caller keeps the read's own limits apart from it.
+    fn topmost_separator_date(ctx: &mut ReadCtx, table: &CfRef) -> Option<String> {
+        let total = ControlCtx::reported_row_count(table)?;
+        let nodes_before = ctx.nodes_visited;
+        let attr = cf_string("AXRows");
+        let mut start = 0usize;
+        while start < total.min(OLDEST_DATE_SCAN_ROWS) {
+            let want = 10.min(total - start);
+            let mut val: CFArrayRef = std::ptr::null();
+            let rc = unsafe {
+                AXUIElementCopyAttributeValues(table.as_ptr(), attr.as_ptr(), start as CFIndex, want as CFIndex, &mut val)
+            };
+            if rc != K_AX_ERROR_SUCCESS || val.is_null() {
+                return None;
+            }
+            let guard = CfRef(val);
+            for (i, row) in cf_to_elements(guard.as_ptr()).iter().enumerate() {
+                let remaining = ctx.hard_deadline.saturating_duration_since(Instant::now());
+                if !optional_scan_may_continue(remaining, ctx.nodes_visited.saturating_sub(nodes_before)) {
+                    return None;
+                }
+                // Row by row: a separator already found is kept even if a later row fails.
+                let parsed = ctx.read_row_checked(row, start + i, true).ok()?;
+                ctx.progress();
+                if let Some(date) = crate::macos_rows::head_oldest_date(std::slice::from_ref(&parsed)) {
+                    return Some(date);
+                }
+            }
+            start += want;
+        }
+        None
+    }
+
+    /// Transcript rows `start..start + count` counted from the oldest loaded row (fewer at the
+    /// end; at most [`READ_RANGE_MAX_ROWS`]). Same stability check as a full read and the tail
+    /// read: the row count, the one target window and the rows themselves must be unchanged
+    /// after reading.
+    fn run_read_range(title: &str, start: usize, count: usize, layout: bool) -> Value {
+        let mut ctx = ReadCtx::new();
+        let res: Result<Map<String, Value>> = (|| {
+            if title.is_empty() {
+                return Err(KaxError::blocked("exact_window_title_required"));
+            }
+            if count > READ_RANGE_MAX_ROWS {
+                return Err(KaxError::blocked("read_range_rows_exceeded"));
+            }
+            let (application, pid) = Self::make_application(0.2)?;
+            let windows = ctx.elements(&application, "AXWindows")?;
+            let (window, tables) = Self::target_chat_window(&mut ctx, windows, title)?;
+            let total = ControlCtx::reported_row_count(&tables[0])
+                .ok_or_else(|| KaxError::blocked("transcript_rows_unavailable"))?;
+            let want = count.min(total.saturating_sub(start));
+            let fetch = |ctx: &mut ReadCtx| -> Result<Vec<CfRef>> {
+                ctx.check_budget()?;
+                if want == 0 {
+                    return Ok(Vec::new());
+                }
+                let attr = cf_string("AXRows");
+                let mut val: CFArrayRef = std::ptr::null();
+                let rc = unsafe {
+                    AXUIElementCopyAttributeValues(
+                        tables[0].as_ptr(),
+                        attr.as_ptr(),
+                        start as CFIndex,
+                        want as CFIndex,
+                        &mut val,
+                    )
+                };
+                if rc != K_AX_ERROR_SUCCESS || val.is_null() {
+                    return Err(KaxError::blocked("transcript_rows_unavailable"));
+                }
+                let guard = CfRef(val);
+                let rows = cf_to_elements(guard.as_ptr());
+                if rows.len() != want {
+                    return Err(KaxError::blocked("transcript_changed_during_read"));
+                }
+                Ok(rows)
+            };
+            let before = fetch(&mut ctx)?;
+            let mut seen = IdentitySet::default();
+            let mut rows = Vec::with_capacity(want);
+            // With `layout`, the same layout facts as a full read (own messages, centered
+            // notices), measured only where the sender rule needs them.
+            let mut senders = SenderContext::default();
+            let mut table_frame: Option<Option<CGRect>> = None;
+            for (i, row) in before.iter().enumerate() {
+                if !seen.insert(row) {
+                    return Err(KaxError::blocked("invalid_transcript_rows"));
+                }
+                let mut parsed = ctx.read_row_checked(row, start + i, true)?;
+                let parts = parsed.get("parts").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                let shape = row_shape(&parts);
+                let need = if layout { senders.need(&shape) } else { LayoutNeed::None };
+                let mut centered = None;
+                if need != LayoutNeed::None {
+                    let table = *table_frame.get_or_insert_with(|| ctx.ax_frame(&tables[0]));
+                    let msg = ctx.message_element(row).and_then(|el| ctx.ax_frame(&el));
+                    if let (Some(t), Some(m)) = (table, msg) {
+                        let (tx, tw, mx, mw) = (t.origin.x, t.size.width, m.origin.x, m.size.width);
+                        if let Some(o) = parsed.as_object_mut() {
+                            if matches!(need, LayoutNeed::Centered | LayoutNeed::Both) {
+                                let c = centered_layout(tx, tw, mx, mw);
+                                centered = Some(c);
+                                o.insert("centered".to_string(), json!(c));
+                            }
+                            if matches!(need, LayoutNeed::OwnSide | LayoutNeed::Both) {
+                                o.insert("ownSide".to_string(), json!(own_side_layout(tx, tw, mx, mw)));
+                            }
+                        }
+                    }
+                }
+                senders.push(&shape, centered);
+                rows.push(parsed);
+                ctx.progress();
+            }
+            let after = fetch(&mut ctx)?;
+            let mut current_windows = Vec::new();
+            for w in ctx.elements(&application, "AXWindows")? {
+                if ctx.string(&w, "AXTitle", false)? == title {
+                    current_windows.push(w);
+                }
+            }
+            let unchanged = current_windows.len() == 1
+                && ax_equal(&current_windows[0], &window)
+                && ControlCtx::reported_row_count(&tables[0]) == Some(total)
+                && before.len() == after.len()
+                && before.iter().zip(after.iter()).all(|(a, b)| ax_equal(a, b));
+            if !unchanged {
+                return Err(KaxError::blocked("transcript_changed_during_read"));
+            }
+            let mut m = Map::new();
+            m.insert("status".to_string(), json!("ok"));
+            m.insert("windowTitle".to_string(), json!(title));
+            m.insert("processId".to_string(), json!(pid));
+            m.insert("rows".to_string(), Value::Array(rows));
+            m.insert("exposedRowCount".to_string(), json!(total));
+            m.insert("rowStart".to_string(), json!(start));
+            Ok(m)
+        })();
+        let map = match res {
+            Ok(m) => m,
+            Err(KaxError::Blocked(reason)) => {
+                let mut m = Map::new();
+                m.insert("status".to_string(), json!("blocked"));
+                m.insert("reason".to_string(), json!(reason));
+                if let Some(modal) = ctx.modal.take() {
+                    m.insert("modal".to_string(), modal);
+                }
+                m
+            }
+            Err(_) => {
+                let mut m = Map::new();
+                m.insert("status".to_string(), json!("bridge_error"));
+                m
+            }
+        };
+        ctx.finalize_report(map)
+    }
+
     /// Reads only the end of a chat transcript for send confirmation: the rows from `start` (or
     /// the last `last` rows) to the end, with on-screen frames of the message parts, refusing more
     /// than [`SEND_TAIL_MAX_ROWS`] rows. Same stability check as a full read.
@@ -3059,6 +4289,9 @@ impl MacosAxDriver {
                 let mut m = Map::new();
                 m.insert("status".to_string(), json!("blocked"));
                 m.insert("reason".to_string(), json!(reason));
+                if let Some(modal) = ctx.modal.take() {
+                    m.insert("modal".to_string(), modal);
+                }
                 m
             }
             Err(_) => {
@@ -3173,6 +4406,19 @@ impl MacosAxDriver {
                 result_rows.push(parsed);
                 ctx.progress();
             }
+            // Rows above the read limit: the oldest loaded day is the topmost separator
+            // (searches read 5000 rows and do not report it). Scanned before the stability
+            // check below, so older rows loading meanwhile fail the read instead of skewing it.
+            let exposed_oldest = (before.2 > 0 && action != "read_all").then(|| {
+                // Optional: whatever the scan finds or fails on, the read itself goes on with
+                // its own node and text limits as they were and a fresh stall timer.
+                let (nodes, bytes) = (ctx.nodes_visited, ctx.text_bytes);
+                let date = Self::topmost_separator_date(&mut ctx, &tables[0]);
+                ctx.nodes_visited = nodes;
+                ctx.text_bytes = bytes;
+                ctx.progress();
+                date
+            });
             let after = ctx.rows(&tables[0], cap)?;
             let mut current_windows = Vec::new();
             for w in ctx.elements(&application, "AXWindows")? {
@@ -3203,6 +4449,9 @@ impl MacosAxDriver {
             m.insert("rowsSource".to_string(), json!(before.3));
             m.insert("rowsTruncated".to_string(), json!(before.2 > 0));
             m.insert("rowLimit".to_string(), json!(cap));
+            if let Some(date) = exposed_oldest {
+                m.insert("exposedOldestDate".to_string(), json!(date));
+            }
             Ok(m)
         })();
 
@@ -3212,6 +4461,9 @@ impl MacosAxDriver {
                 let mut m = Map::new();
                 m.insert("status".to_string(), json!("blocked"));
                 m.insert("reason".to_string(), json!(reason));
+                if let Some(modal) = ctx.modal.take() {
+                    m.insert("modal".to_string(), modal);
+                }
                 m
             }
             Err(_) => {
@@ -3400,10 +4652,29 @@ impl MacosAxDriver {
                     | "search_rooms"
                     | "members"
                     | "folders"
+                    | "open_friend"
+                    | "friends"
+                    | "friend_avatar"
             ) {
                 return Err(KaxError::blocked("invalid_control_request"));
             }
             let (application, pid) = Self::make_application(0.2)?;
+            if matches!(command, "open_friend" | "friends" | "friend_avatar") {
+                // Reading the whole list takes about 20 ms per row (1000 friends: ~20 s).
+                let deadline = if command == "friends" { FRIENDS_LIST_DEADLINE } else { FRIEND_CHAT_DEADLINE };
+                ctx.deadline = ctx.started + deadline;
+                let mut ui = LiveFriendUi { ctx: &mut ctx, app: application, pid };
+                let name = args.get("friendName").and_then(|v| v.as_str()).unwrap_or("");
+                return match command {
+                    "open_friend" => open_friend_chat_flow(&mut ui, name),
+                    "friend_avatar" => friend_avatar_flow(&mut ui, name),
+                    _ => {
+                        let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                        let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+                        list_friends_flow(&mut ui, query, limit)
+                    }
+                };
+            }
             let title = args
                 .get("windowTitle")
                 .and_then(|v| v.as_str())
@@ -3457,6 +4728,12 @@ impl MacosAxDriver {
                 }
                 let require_self = args.get("requireSelf") == Some(&Value::Bool(true));
                 let names_only = !require_self;
+                // The caller found the room further down the (search) list: bring that row on
+                // screen first; the row must still carry the requested name below.
+                let row_index = args.get("rowIndex").and_then(|v| v.as_i64());
+                if let Some(index) = row_index {
+                    ctx.reveal_room_row(&main, index)?;
+                }
                 let (entries, _reported, _rows_source) = ctx.room_entries(&main, names_only)?;
 
                 if title.is_empty() {
@@ -3487,7 +4764,8 @@ impl MacosAxDriver {
                 }
                 // Window titles carry no type label, so with a same-named room of another type in
                 // the list an open window titled `title` cannot be told apart.
-                let other_type_listed = found.typed && found.other_type > 0;
+                let other_type_listed = found.typed
+                    && (found.other_type > 0 || args.get("otherTypeListed") == Some(&Value::Bool(true)));
                 if require_self {
                     if matching.is_empty() {
                         return ctx.verify_self_via_friends_menu(&application, pid, title);
@@ -3537,6 +4815,12 @@ impl MacosAxDriver {
                     None
                 };
                 let cell = &matching[0].0;
+                if let Some(index) = row_index {
+                    let row = ControlCtx::attr(cell, "AXParent");
+                    if row.as_ref().and_then(ControlCtx::row_index) != Some(index) {
+                        return Err(KaxError::blocked("room_row_changed"));
+                    }
+                }
                 if ControlCtx::elements(cell, "AXChildren")
                     .iter()
                     .any(|c| ControlCtx::string(c, "AXRole") == "AXMenu")
@@ -3655,6 +4939,10 @@ impl MacosAxDriver {
                 m.insert("reason".to_string(), json!(reason));
                 m.insert("windowTitle".to_string(), json!(title));
                 m.insert("windowOpened".to_string(), json!(window_opened));
+                // `modal` belongs only to a sheet block (not to `opened_window_not_observed`).
+                if let Some(modal) = ctx.modal.take().filter(|_| reason == "modal_dialog_present") {
+                    m.insert("modal".to_string(), modal);
+                }
                 return Ok(m);
             }
 
@@ -3673,7 +4961,8 @@ impl MacosAxDriver {
                 return Ok(m);
             }
             if command == "close" {
-                return ctx.close_window(&application, title);
+                let dismiss = args.get("dismissModal").and_then(|v| v.as_str());
+                return ctx.close_window(&application, title, dismiss);
             }
             let target = ctx.window(&application, title)?;
             if command == "members" {
@@ -3943,6 +5232,9 @@ impl MacosAxDriver {
                 let mut m = Map::new();
                 m.insert("status".to_string(), json!("blocked"));
                 m.insert("reason".to_string(), json!(reason));
+                if let Some(modal) = ctx.modal.take() {
+                    m.insert("modal".to_string(), modal);
+                }
                 m
             }
             Err(_) => {
@@ -3951,6 +5243,11 @@ impl MacosAxDriver {
                 m
             }
         };
+        // A row revealed for `open` (rowIndex) is scrolled back on every path.
+        let mut map = map;
+        if let Some(restored) = ctx.restore_room_row_scroll() {
+            map.insert("roomRowScrollRestored".to_string(), json!(restored));
+        }
         ctx.finalize_report(map)
     }
 
@@ -4090,150 +5387,7 @@ impl MacosAxDriver {
                     return Err(KaxError::blocked("attachment_not_fully_visible"));
                 }
                 let title = ctx.string(&window, "AXTitle", false)?;
-                ensure_ns_application_shared();
-
-                // ScreenCaptureKit: SCShareableContent.getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:
-                let (tx, rx) = mpsc::channel::<Option<usize>>();
-                let content_block = RcBlock::new(move |content: *mut c_void, _err: *mut c_void| {
-                    let retained = if content.is_null() {
-                        None
-                    } else {
-                        unsafe { CFRetain(content as CFTypeRef) };
-                        Some(content as usize)
-                    };
-                    let _ = tx.send(retained);
-                });
-                unsafe {
-                    let sc_cls = cls("SCShareableContent");
-                    let f: extern "C" fn(*mut c_void, *mut c_void, u8, u8, *const c_void) =
-                        std::mem::transmute(objc_msgSend as *const ());
-                    f(
-                        sc_cls,
-                        sel("getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:"),
-                        1,
-                        0,
-                        &*content_block as *const _ as *const c_void,
-                    );
-                }
-                let content_ptr = rx
-                    .recv_timeout(Duration::from_secs(3))
-                    .map_err(|_| KaxError::blocked("attachment_capture_timeout"))?
-                    .ok_or_else(|| KaxError::blocked("attachment_capture_window_not_unique"))?;
-                let _content_guard = CfRef(content_ptr as CFTypeRef);
-
-                let (capture_win, window_rect) = unsafe {
-                    let get_wins: extern "C" fn(*mut c_void, *mut c_void) -> CFArrayRef =
-                        std::mem::transmute(objc_msgSend as *const ());
-                    let wins = get_wins(content_ptr as *mut c_void, sel("windows"));
-                    let mut cands = Vec::new();
-                    if !wins.is_null() {
-                        let cnt = CFArrayGetCount(wins);
-                        let get_app: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
-                            std::mem::transmute(objc_msgSend as *const ());
-                        let get_pid: extern "C" fn(*mut c_void, *mut c_void) -> i32 =
-                            std::mem::transmute(objc_msgSend as *const ());
-                        let get_title: extern "C" fn(*mut c_void, *mut c_void) -> CFStringRef =
-                            std::mem::transmute(objc_msgSend as *const ());
-                        for i in 0..cnt {
-                            let w = CFArrayGetValueAtIndex(wins, i) as *mut c_void;
-                            let app = get_app(w, sel("owningApplication"));
-                            if app.is_null() || get_pid(app, sel("processID")) != pid {
-                                continue;
-                            }
-                            let t = cf_to_string(get_title(w, sel("title"))).unwrap_or_default();
-                            if t == title {
-                                cands.push(w);
-                            }
-                        }
-                    }
-                    if cands.len() != 1 {
-                        return Err(KaxError::blocked("attachment_capture_window_not_unique"));
-                    }
-                    let w = cands[0];
-                    (w, sc_window_frame(w))
-                };
-
-                if !window_rect.contains(&rect) {
-                    return Err(KaxError::blocked("attachment_not_fully_visible"));
-                }
-
-                let captured_img: CGImageRef = unsafe {
-                    let alloc: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
-                        std::mem::transmute(objc_msgSend as *const ());
-                    let filter_alloc = alloc(cls("SCContentFilter"), sel("alloc"));
-                    let init_filter: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void =
-                        std::mem::transmute(objc_msgSend as *const ());
-                    let filter = init_filter(
-                        filter_alloc,
-                        sel("initWithDesktopIndependentWindow:"),
-                        capture_win,
-                    );
-                    let _filter_guard = CfRef(filter as CFTypeRef);
-
-                    let cfg = alloc(alloc(cls("SCStreamConfiguration"), sel("alloc")), sel("init"));
-                    let _cfg_guard = CfRef(cfg as CFTypeRef);
-                    let set_usize: extern "C" fn(*mut c_void, *mut c_void, usize) =
-                        std::mem::transmute(objc_msgSend as *const ());
-                    let set_bool: extern "C" fn(*mut c_void, *mut c_void, u8) =
-                        std::mem::transmute(objc_msgSend as *const ());
-                    set_usize(cfg, sel("setWidth:"), (window_rect.size.width * 2.0) as usize);
-                    set_usize(cfg, sel("setHeight:"), (window_rect.size.height * 2.0) as usize);
-                    set_bool(cfg, sel("setShowsCursor:"), 0);
-                    set_bool(cfg, sel("setScalesToFit:"), 1);
-                    set_bool(cfg, sel("setIgnoreShadowsSingleWindow:"), 1);
-
-                    let (tx2, rx2) = mpsc::channel::<Option<usize>>();
-                    let cap_block = RcBlock::new(move |img: CGImageRef, _err: *mut c_void| {
-                        let retained = if img.is_null() {
-                            None
-                        } else {
-                            CGImageRetain(img);
-                            Some(img as usize)
-                        };
-                        let _ = tx2.send(retained);
-                    });
-                    let sc_mgr = cls("SCScreenshotManager");
-                    let cap_fn: extern "C" fn(
-                        *mut c_void,
-                        *mut c_void,
-                        *mut c_void,
-                        *mut c_void,
-                        *const c_void,
-                    ) = std::mem::transmute(objc_msgSend as *const ());
-                    cap_fn(
-                        sc_mgr,
-                        sel("captureImageWithFilter:configuration:completionHandler:"),
-                        filter,
-                        cfg,
-                        &*cap_block as *const _ as *const c_void,
-                    );
-                    rx2.recv_timeout(Duration::from_secs(3))
-                        .map_err(|_| KaxError::blocked("attachment_window_capture_failed"))?
-                        .ok_or_else(|| KaxError::blocked("attachment_window_capture_failed"))?
-                        as CGImageRef
-                };
-                let cap_guard = CfRef(captured_img);
-
-                let cap_w = unsafe { CGImageGetWidth(cap_guard.as_ptr()) } as f64;
-                let cap_h = unsafe { CGImageGetHeight(cap_guard.as_ptr()) } as f64;
-                let scale_x = cap_w / window_rect.size.width;
-                let scale_y = cap_h / window_rect.size.height;
-                let crop_rect = CGRect {
-                    origin: CGPoint {
-                        x: (rect.min_x() - window_rect.min_x()) * scale_x,
-                        y: (rect.min_y() - window_rect.min_y()) * scale_y,
-                    },
-                    size: CGSize {
-                        width: rect.size.width * scale_x,
-                        height: rect.size.height * scale_y,
-                    },
-                }
-                .integral();
-                let crop = unsafe { CGImageCreateWithImageInRect(cap_guard.as_ptr(), crop_rect) };
-                if crop.is_null() {
-                    return Err(KaxError::blocked("attachment_crop_failed"));
-                }
-                let crop_guard = CfRef(crop);
+                let crop_guard = capture_window_crop(pid, &title, rect, "attachment")?;
 
                 let cur_frame = ctx.frame(&images[0])?;
                 let cur_row_parts = ctx
@@ -4303,6 +5457,9 @@ impl MacosAxDriver {
                 let mut m = Map::new();
                 m.insert("status".to_string(), json!("blocked"));
                 m.insert("reason".to_string(), json!(reason));
+                if let Some(modal) = ctx.modal.take() {
+                    m.insert("modal".to_string(), modal);
+                }
                 m
             }
             Err(_) => {
@@ -4346,6 +5503,14 @@ impl AxDriver for MacosAxDriver {
 
     fn read_tail(&self, window_title: &str, start: Option<usize>, last: usize) -> Option<Result<Value>> {
         Some(Ok(Self::run_read_tail(window_title, start, last)))
+    }
+
+    fn read_range(&self, window_title: &str, start: usize, count: usize) -> Option<Result<Value>> {
+        Some(Ok(Self::run_read_range(window_title, start, count, false)))
+    }
+
+    fn read_range_with_layout(&self, window_title: &str, start: usize, count: usize) -> Option<Result<Value>> {
+        Some(Ok(Self::run_read_range(window_title, start, count, true)))
     }
 
     fn capture_attachment(

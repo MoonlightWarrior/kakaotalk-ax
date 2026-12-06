@@ -218,6 +218,19 @@ pub fn check_search_toolbar_geometry(
 
 /// Newest transcript rows one `read_messages` snapshot covers (its `offset` paging range).
 pub const READ_ROW_CAP: usize = 1000;
+/// How many of the first transcript rows are scanned for the topmost date separator.
+pub const OLDEST_DATE_SCAN_ROWS: usize = 120;
+/// The oldest-date scan is optional: it stops when the call has less than this left (so the
+/// read itself can still finish) or after this many AX nodes of its own.
+pub const OPTIONAL_SCAN_MIN_REMAINING: std::time::Duration = std::time::Duration::from_secs(3);
+pub const OPTIONAL_SCAN_MAX_NODES: usize = 20_000;
+
+/// Whether an optional scan (the oldest loaded date) may read another row.
+pub fn optional_scan_may_continue(remaining: std::time::Duration, scan_nodes: usize) -> bool {
+    remaining >= OPTIONAL_SCAN_MIN_REMAINING && scan_nodes < OPTIONAL_SCAN_MAX_NODES
+}
+/// Most rows one `read_range` reads.
+pub const READ_RANGE_MAX_ROWS: usize = 700;
 /// Rows read from the end of the transcript for a send baseline.
 pub const SEND_TAIL_ROWS: usize = 15;
 /// Most rows a send confirmation reads from the baseline start to the end; more new rows than
@@ -535,6 +548,60 @@ pub fn room_scroll_stop(
         Some("no_new_rows")
     } else {
         None
+    }
+}
+
+/// How far (in scroll-bar units) the room list may sit from where the tool put it and still
+/// count as unmoved.
+pub const ROOM_SCROLL_TOLERANCE: f64 = 0.002;
+
+/// Whether the room list moved away from where the tool put it (`expected`: the value read right
+/// after setting it, which includes any correction the app made). An unreadable current value
+/// proves nothing here.
+pub fn room_scroll_moved_by_user(expected: f64, current: Option<f64>) -> bool {
+    current.is_some_and(|c| (c - expected).abs() > ROOM_SCROLL_TOLERANCE)
+}
+
+/// Whether to put the room list back: only when nobody moved it and it is still readably where
+/// the tool left it. A user move, an unreadable current value or an unknown expected position
+/// all leave it alone (reported as `restored: false`).
+pub fn room_scroll_should_restore(user_moved: bool, expected: Option<f64>, current: Option<f64>) -> bool {
+    !user_moved
+        && matches!((expected, current), (Some(e), Some(c)) if (c - e).abs() <= ROOM_SCROLL_TOLERANCE)
+}
+
+/// Scroll-bar `AXValue` (0.0–1.0) that puts the row at `index` near the middle of a list of
+/// `total_rows` rows showing `visible_rows` at a time (0.0 when everything fits).
+pub fn room_row_scroll_value(index: usize, visible_rows: usize, total_rows: usize) -> f64 {
+    let hidden = total_rows.saturating_sub(visible_rows);
+    if hidden == 0 {
+        return 0.0;
+    }
+    let top = index as f64 - visible_rows as f64 / 2.0;
+    (top / hidden as f64).clamp(0.0, 1.0)
+}
+
+/// Picks the one room named `requested` from the whole (scrolled) room-search result list:
+/// `(name, rowIndex)` per row, and whether every result row was read.
+///
+/// Returns the row index to open and whether a same-named room of another type is listed
+/// anywhere in the results (a typed request then cannot trust an open window titled with the
+/// bare name), or the blocked reason and that same flag (for `room_type_mismatch`). A list that
+/// was not read to the end cannot rule out a second room with the same name, so a single match
+/// there is still blocked.
+pub fn pick_room_in_results(
+    requested: &str,
+    rows: &[(&str, Option<i64>)],
+    complete: bool,
+) -> std::result::Result<(i64, bool), (&'static str, bool)> {
+    let names: Vec<&str> = rows.iter().map(|(n, _)| *n).collect();
+    let found = match_room_name(requested, &names);
+    let other_type = found.typed && found.other_type > 0;
+    match found.matching.as_slice() {
+        [] => Err(("room_not_in_exposed_list", other_type)),
+        [_] if !complete => Err(("room_search_results_incomplete", false)),
+        [i] => rows[*i].1.map(|index| (index, other_type)).ok_or(("room_row_index_unavailable", false)),
+        _ => Err(("target_room_name_ambiguous", false)),
     }
 }
 
@@ -1107,4 +1174,142 @@ pub fn optional_failures_json(map: &HashMap<String, usize>) -> Value {
         out.insert(k.clone(), json!(v));
     }
     Value::Object(out)
+}
+
+/// Read access to a window's sheets for [`inspect_modal`] and [`modal_gone`]. Every lookup
+/// says whether it succeeded (`None`: the AX call failed), so a failed lookup is never mistaken
+/// for "no button" or "no sheet".
+pub trait SheetTree {
+    type El: Clone;
+    fn children(&self, el: &Self::El) -> Option<Vec<Self::El>>;
+    fn role(&self, el: &Self::El) -> Option<String>;
+    /// A static text's value.
+    fn text(&self, el: &Self::El) -> Option<String>;
+    /// A button's label: its title, else its description.
+    fn label(&self, el: &Self::El) -> Option<String>;
+    /// The application's windows.
+    fn windows(&self, app: &Self::El) -> Option<Vec<Self::El>>;
+    /// A window's title.
+    fn title(&self, el: &Self::El) -> Option<String>;
+}
+
+/// What a sheet or dialog directly in a window shows, read only. `dismissible` is true only for
+/// exactly one such sheet holding exactly one button and nothing else that takes input (texts
+/// and images aside), every lookup having succeeded; `button` is that button.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModalInspection<E> {
+    pub texts: Vec<String>,
+    pub buttons: Vec<String>,
+    pub dismissible: bool,
+    pub button: Option<E>,
+}
+
+const MODAL_ROLES: &[&str] = &["AXSheet", "AXDialog"];
+const MODAL_CONTAINERS: &[&str] = &["AXGroup", "AXScrollArea", "AXLayoutArea"];
+
+/// The sheets and dialogs directly in `window`, or `None` when a lookup failed.
+fn direct_modals<T: SheetTree>(tree: &T, window: &T::El) -> Option<Vec<T::El>> {
+    let mut out = Vec::new();
+    for child in tree.children(window)? {
+        if MODAL_ROLES.contains(&tree.role(&child)?.as_str()) {
+            out.push(child);
+        }
+    }
+    Some(out)
+}
+
+/// Reports the sheet(s) directly in `window`; `None` when there is none (a blocking dialog
+/// elsewhere is not described). Any failed lookup makes the result not dismissible.
+pub fn inspect_modal<T: SheetTree>(tree: &T, window: &T::El) -> Option<ModalInspection<T::El>> {
+    fn walk<T: SheetTree>(
+        tree: &T,
+        el: &T::El,
+        depth: usize,
+        out: &mut ModalInspection<T::El>,
+        buttons: &mut Vec<T::El>,
+    ) -> bool {
+        let Some(children) = tree.children(el) else { return false };
+        let mut ok = true;
+        for child in children {
+            match tree.role(&child).as_deref() {
+                None => ok = false,
+                Some("AXStaticText") => match tree.text(&child) {
+                    Some(t) => out.texts.push(t),
+                    None => ok = false,
+                },
+                Some("AXButton") => match tree.label(&child) {
+                    Some(l) => {
+                        out.buttons.push(l);
+                        buttons.push(child);
+                    }
+                    None => ok = false,
+                },
+                Some("AXImage") => {}
+                Some(r) if MODAL_CONTAINERS.contains(&r) && depth < 6 => {
+                    ok &= walk(tree, &child, depth + 1, out, buttons);
+                }
+                // A field, checkbox, menu, … (or a container too deep): not a simple notice.
+                Some(_) => ok = false,
+            }
+        }
+        ok
+    }
+    let mut out = ModalInspection { texts: Vec::new(), buttons: Vec::new(), dismissible: false, button: None };
+    let Some(modals) = direct_modals(tree, window) else {
+        // The window's own children could not be read: nothing can be described or pressed.
+        return Some(out);
+    };
+    if modals.is_empty() {
+        return None;
+    }
+    let mut buttons = Vec::new();
+    let mut ok = true;
+    for modal in &modals {
+        ok &= walk(tree, modal, 0, &mut out, &mut buttons);
+    }
+    out.texts.retain(|t| !t.trim().is_empty());
+    out.dismissible = ok && modals.len() == 1 && buttons.len() == 1;
+    if out.dismissible {
+        out.button = buttons.into_iter().next();
+    }
+    Some(out)
+}
+
+/// Whether `window` has no sheet or dialog directly in it: `Some(true)` only when its children
+/// were read and none is one; `None` when a lookup failed (never taken as gone).
+pub fn modal_gone<T: SheetTree>(tree: &T, window: &T::El) -> Option<bool> {
+    Some(direct_modals(tree, window)?.is_empty())
+}
+
+/// Reads `window`'s sheet again right before pressing and returns the button to press: the
+/// button as read now, only when the sheet is still dismissible with the same texts and buttons
+/// the caller's label was checked against. Otherwise `Err` with what the window shows now
+/// (`None`: no sheet any more), and nothing is to be pressed; a failed lookup is never the same.
+pub fn button_to_press<T: SheetTree>(
+    tree: &T,
+    window: &T::El,
+    before: &ModalInspection<T::El>,
+) -> std::result::Result<T::El, Option<ModalInspection<T::El>>> {
+    let now = inspect_modal(tree, window);
+    let unchanged = now.as_ref().is_some_and(|now| {
+        before.dismissible && now.dismissible && now.texts == before.texts && now.buttons == before.buttons
+    });
+    match now {
+        Some(ModalInspection { button: Some(button), .. }) if unchanged => Ok(button),
+        other => Err(other),
+    }
+}
+
+/// Whether the window titled `title` is gone from `app`: only when the window list and every
+/// window's title were read and none is `title` (a failed lookup is never taken as closed).
+pub fn window_gone<T: SheetTree>(tree: &T, app: &T::El, title: &str) -> bool {
+    let Some(windows) = tree.windows(app) else { return false };
+    let mut titles = Vec::with_capacity(windows.len());
+    for window in &windows {
+        match tree.title(window) {
+            Some(t) => titles.push(t),
+            None => return false,
+        }
+    }
+    !titles.iter().any(|t| t == title)
 }

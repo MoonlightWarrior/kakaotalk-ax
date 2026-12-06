@@ -1,4 +1,4 @@
-//! Shared KakaoTalk AX core: 15-tool trait, row classification, snapshot hashing,
+//! Shared KakaoTalk AX core: 16-tool trait, row classification, snapshot hashing,
 //! pagination, search, batch read, and idempotent send engine.
 
 use std::collections::{HashMap, HashSet};
@@ -21,12 +21,12 @@ use crate::state::{
     JOURNAL_SCHEMA_VERSION,
 };
 use crate::validation::{
-    validate_integer, validate_operation_id, validate_output_path, validate_query_text,
+    validate_integer, validate_iso_date, validate_operation_id, validate_output_path, validate_query_text,
     validate_read_title, validate_send_text, validate_snapshot_id_for_read,
     validate_snapshot_id_required, validate_title, validate_wait_seconds,
 };
 
-/// Unified 15-tool + build backend interface implemented by both macOS AX and Windows Win32.
+/// Unified 16-tool + build backend interface implemented by both macOS AX and Windows Win32.
 pub trait KakaoBackend: Send + Sync {
     fn build(&self, kind: &str) -> Result<Value>;
     fn windows(&self) -> Result<Value>;
@@ -47,7 +47,33 @@ pub trait KakaoBackend: Send + Sync {
         let _ = (room_name, row_index, row_hash);
         Err(KaxError::blocked("room_row_open_unsupported"))
     }
+    /// Opens the 1:1 chat window of the friend named exactly `friend_name` from the Friends list
+    /// (macOS), also for a friend without a chat room yet. Never sends anything.
+    fn open_friend_chat(&self, friend_name: &str) -> Result<Value> {
+        let _ = friend_name;
+        Ok(json!({"status": "blocked", "reason": "open_friend_chat_unsupported", "databaseCalls": 0}))
+    }
+    /// Friends list rows (macOS): the app's friend search results for `query`, or the whole list
+    /// with its sections when `query` is empty. Read only; the Friends UI is put back.
+    fn friends(&self, query: &str, limit: i64) -> Result<Value> {
+        let _ = (query, limit);
+        Ok(json!({"status": "blocked", "reason": "friends_unsupported", "databaseCalls": 0}))
+    }
+    /// The profile thumbnail of the friend named exactly `friend_name` as the Friends list shows
+    /// it (macOS), saved as a PNG (`imagePath`). Read only; the Friends UI is put back.
+    fn friend_avatar(&self, friend_name: &str, output_path: Option<&str>) -> Result<Value> {
+        let _ = (friend_name, output_path);
+        Ok(json!({"status": "blocked", "reason": "friend_avatar_unsupported", "databaseCalls": 0}))
+    }
     fn close_room(&self, window_title: &str) -> Result<Value>;
+    /// [`KakaoBackend::close_room`] that first presses the window's one sheet button labelled
+    /// exactly `dismiss_modal` (macOS; only a sheet `modal.dismissible` describes).
+    fn close_room_with(&self, window_title: &str, dismiss_modal: Option<&str>) -> Result<Value> {
+        match dismiss_modal {
+            None => self.close_room(window_title),
+            Some(_) => Ok(json!({"status": "blocked", "reason": "dismiss_modal_unsupported", "databaseCalls": 0})),
+        }
+    }
     /// Members of an open group room, read from its member list (macOS).
     fn members(&self, window_title: &str, limit: i64) -> Result<Value>;
     fn read_messages(
@@ -57,6 +83,19 @@ pub trait KakaoBackend: Send + Sync {
         offset: i64,
         snapshot_id: &str,
     ) -> Result<Value>;
+    /// Reads `limit` rows starting `offset` rows after the oldest loaded row (macOS), so a room
+    /// loaded beyond the newest-rows limit can be read from its start. `snapshot_id` is the
+    /// token a previous page returned; it changes when older rows were loaded meanwhile.
+    fn read_messages_from_oldest(
+        &self,
+        window_title: &str,
+        limit: i64,
+        offset: i64,
+        snapshot_id: &str,
+    ) -> Result<Value> {
+        let _ = (window_title, limit, offset, snapshot_id);
+        Ok(json!({"status": "blocked", "reason": "read_from_oldest_unsupported", "databaseCalls": 0}))
+    }
     fn read_attachment(
         &self,
         window_title: &str,
@@ -74,6 +113,24 @@ pub trait KakaoBackend: Send + Sync {
         max_workers: i64,
     ) -> Result<Value>;
     fn load_more(&self, window_title: &str, pages: i64) -> Result<Value>;
+    /// [`KakaoBackend::load_more`] with `read_after=false` (skip the final newest-rows read)
+    /// and `until_date` (`YYYY-MM-DD`: stop once that day's start is loaded). macOS only.
+    fn load_more_with(
+        &self,
+        window_title: &str,
+        pages: i64,
+        read_after: bool,
+        until_date: Option<&str>,
+    ) -> Result<Value> {
+        if read_after && until_date.is_none() {
+            return self.load_more(window_title, pages);
+        }
+        Ok(json!({
+            "status": "blocked",
+            "reason": "load_more_options_unsupported",
+            "databaseCalls": 0,
+        }))
+    }
     #[allow(clippy::too_many_arguments)]
     fn search_messages(
         &self,
@@ -96,6 +153,14 @@ pub trait KakaoBackend: Send + Sync {
         require_self: bool,
     ) -> Result<Value>;
     fn send_result(&self, operation_id: &str, wait_seconds: f64) -> Result<Value>;
+}
+
+/// A friend name as shown in the Friends list: non-empty, at most 4096 bytes, one line.
+pub fn validate_friend_name(name: &str) -> Result<()> {
+    if name.trim().is_empty() || name.len() > 4096 || name.contains(['\n', '\r']) {
+        return Err(KaxError::validation("An exact friend_name of 1..4096 UTF-8 bytes on one line is required"));
+    }
+    Ok(())
 }
 
 /// A room-list folder name as shown on its tab: non-empty, at most 200 bytes, no newlines.
@@ -322,6 +387,20 @@ pub trait AxDriver: Send + Sync {
     }
 
     fn control(&self, action: &str, args: &Map<String, Value>) -> Result<Value>;
+
+    /// Transcript rows `start..start + count`, counted from the oldest loaded row (fewer at the
+    /// end), checked like a full read: the row count, the target window and the rows must be
+    /// the same after reading. `None`: not supported.
+    fn read_range(&self, window_title: &str, start: usize, count: usize) -> Option<Result<Value>> {
+        let _ = (window_title, start, count);
+        None
+    }
+
+    /// [`AxDriver::read_range`] with the sender layout facts of a full read (`ownSide`,
+    /// `centered`), for reading messages from the oldest side.
+    fn read_range_with_layout(&self, window_title: &str, start: usize, count: usize) -> Option<Result<Value>> {
+        self.read_range(window_title, start, count)
+    }
 
     /// Rows from `start` (or the last `last` rows) to the end of the transcript, with part
     /// `frame`s, for send confirmation. `None`: not supported, confirm with full reads.
@@ -1362,7 +1441,12 @@ impl<D: AxDriver + 'static> KakaoBackend for AxEngine<D> {
         // "오픈채팅, " / "팀채팅, " type label shown in the list.
         let search = self.search_rooms(crate::macos_ax_logic::room_base_name(window_title))?;
         let open_res = if search.get("status").and_then(|v| v.as_str()) == Some("ok") {
-            self.driver_control("open", &args)?
+            let first = self.driver_control("open", &args)?;
+            if first.get("reason").and_then(|v| v.as_str()) == Some("room_not_in_exposed_list") {
+                self.open_room_in_scrolled_results(window_title, &args, first)?
+            } else {
+                first
+            }
         } else {
             search
         };
@@ -1386,10 +1470,63 @@ impl<D: AxDriver + 'static> KakaoBackend for AxEngine<D> {
         Ok(Value::Object(out))
     }
 
+    fn open_friend_chat(&self, friend_name: &str) -> Result<Value> {
+        validate_friend_name(friend_name)?;
+        let mut args = Map::new();
+        args.insert("friendName".to_string(), json!(friend_name));
+        self.control_locked("open_friend", args)
+    }
+
+    fn friends(&self, query: &str, limit: i64) -> Result<Value> {
+        validate_query_text(query, true)?;
+        if query.contains(['\n', '\r']) {
+            return Err(KaxError::validation("query must be one line"));
+        }
+        validate_integer(limit, "limit", 1, crate::macos_friend_chat::MAX_FRIEND_LIST_LIMIT as i64)?;
+        let mut args = Map::new();
+        args.insert("query".to_string(), json!(query));
+        args.insert("limit".to_string(), json!(limit));
+        self.control_locked("friends", args)
+    }
+
+    fn friend_avatar(&self, friend_name: &str, output_path: Option<&str>) -> Result<Value> {
+        validate_friend_name(friend_name)?;
+        validate_output_path(output_path)?;
+        let mut args = Map::new();
+        args.insert("friendName".to_string(), json!(friend_name));
+        let mut value = self.control_locked("friend_avatar", args)?;
+        let obj = value
+            .as_object_mut()
+            .ok_or_else(|| KaxError::runtime("RuntimeError", "Invalid friend avatar result"))?;
+        let encoded = obj.remove("imageBase64");
+        if obj.get("status").and_then(|v| v.as_str()) == Some("ok") {
+            let b64 = encoded
+                .as_ref()
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| KaxError::runtime("RuntimeError", "Friend avatar reader returned no image"))?;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|e| KaxError::runtime("RuntimeError", e.to_string()))?;
+            let final_path = write_private_png(&bytes, output_path)?;
+            obj.insert("imagePath".to_string(), Value::String(final_path.display().to_string()));
+        }
+        Ok(value)
+    }
+
     fn close_room(&self, window_title: &str) -> Result<Value> {
+        self.close_room_with(window_title, None)
+    }
+
+    fn close_room_with(&self, window_title: &str, dismiss_modal: Option<&str>) -> Result<Value> {
         validate_title(window_title)?;
         let mut args = Map::new();
         args.insert("windowTitle".to_string(), json!(window_title));
+        if let Some(label) = dismiss_modal {
+            if label.trim().is_empty() || label.len() > 256 {
+                return Err(KaxError::validation("dismiss_modal must be a button label of 1..256 bytes"));
+            }
+            args.insert("dismissModal".to_string(), json!(label));
+        }
         self.control_locked("close", args)
     }
 
@@ -1418,6 +1555,202 @@ impl<D: AxDriver + 'static> KakaoBackend for AxEngine<D> {
 
         let raw = self.call_checked("read", &[window_title.to_string()], None)?;
         Ok(read_page_from_raw(raw, window_title, limit, offset, snapshot_id))
+    }
+
+    fn read_messages_from_oldest(
+        &self,
+        window_title: &str,
+        limit: i64,
+        offset: i64,
+        snapshot_id: &str,
+    ) -> Result<Value> {
+        validate_read_title(window_title)?;
+        validate_integer(limit, "limit", 1, 500)?;
+        validate_integer(offset, "offset", 0, 10_000_000)?;
+        validate_snapshot_id_for_read(snapshot_id, offset)?;
+        let _budget = CallBudget::begin();
+        let started = Instant::now();
+        let unsupported = || {
+            json!({
+                "status": "blocked",
+                "source": "macos_accessibility",
+                "reason": "read_from_oldest_unsupported",
+                "databaseCalls": 0,
+            })
+        };
+        let changed = |reason: &str, token: &str| {
+            json!({
+                "status": "snapshot_changed",
+                "source": "macos_accessibility",
+                "reason": reason,
+                "items": [],
+                "databaseCalls": 0,
+                "snapshotId": token,
+            })
+        };
+        // The oldest rows anchor the page positions: loading older rows shifts every position.
+        let head = match self.driver.read_range(window_title, 0, LOAD_HEAD_ROWS) {
+            Some(r) => r?,
+            None => return Ok(unsupported()),
+        };
+        if head.get("status").and_then(|v| v.as_str()) != Some("ok") {
+            return Ok(head);
+        }
+        // A later page compares the same rows its token was made with.
+        let anchor_rows = oldest_anchor_rows_of(snapshot_id).unwrap_or_else(|| oldest_anchor_rows(&head));
+        let anchor = oldest_anchor(&head, window_title, anchor_rows);
+        if !snapshot_id.is_empty() && snapshot_id != anchor {
+            let fresh = oldest_anchor(&head, window_title, oldest_anchor_rows(&head));
+            return Ok(changed("Older rows were loaded; restart at offset 0", &fresh));
+        }
+        let head_total = head.get("exposedRowCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let offset_u = offset as usize;
+        let limit_u = limit as usize;
+        let empty_page = |total: usize| {
+            json!({
+                "status": "ok", "source": "macos_accessibility", "windowTitle": window_title,
+                "from": "oldest", "items": [], "total": total, "limit": limit, "offset": offset,
+                "hasMore": false, "nextOffset": Value::Null, "snapshotId": anchor,
+                "textMessageCount": 0, "unclassifiedRowCount": 0, "attachmentRowCount": 0,
+                "coverage": {"scope": "rows_from_oldest_loaded", "exposedRowCount": total,
+                             "historyComplete": false, "consistency": "best_effort"},
+                "databaseCalls": 0, "uiActions": 0,
+            })
+        };
+        if offset_u >= head_total {
+            return Ok(empty_page(head_total));
+        }
+        // Rows just above the page give its date and the sender of a follow-up first row.
+        let context = offset_u.min(READ_FROM_OLDEST_CONTEXT_ROWS);
+        let start = offset_u - context;
+        let page = match self.driver.read_range_with_layout(window_title, start, context + limit_u) {
+            Some(r) => r?,
+            None => return Ok(unsupported()),
+        };
+        if page.get("status").and_then(|v| v.as_str()) != Some("ok") {
+            return Ok(page);
+        }
+        let total = page.get("exposedRowCount").and_then(|v| v.as_u64()).unwrap_or(0);
+        let mut rows: Vec<Value> = page.get("rows").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let index = |r: &Value| r.get("rowIndex").and_then(|v| v.as_u64());
+        let is_separator = |r: &Value| crate::macos_rows::head_oldest_date(std::slice::from_ref(r)).is_some();
+        // The page's first row itself, or a context row above it, may already be a separator.
+        let page_has_date = rows.iter().take_while(|r| index(r).unwrap_or(0) <= offset as u64).any(is_separator);
+        let date_search = if page_has_date || start == 0 {
+            "page"
+        } else {
+            // Find the separator further up for the page's date: small chunks upward, bounded
+            // (a busy day can run hundreds of rows; each off-screen row costs tens of ms).
+            let mut upper = start;
+            let floor = start.saturating_sub(READ_FROM_OLDEST_DATE_SCAN_ROWS);
+            let mut outcome = "not_found";
+            while upper > floor {
+                let from = upper.saturating_sub(READ_FROM_OLDEST_CONTEXT_ROWS).max(floor);
+                let scan = match self.driver.read_range(window_title, from, upper - from) {
+                    Some(Ok(scan)) if scan.get("status").and_then(|v| v.as_str()) == Some("ok") => scan,
+                    _ => {
+                        outcome = "failed";
+                        break;
+                    }
+                };
+                let scanned: Vec<Value> = scan.get("rows").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                if let Some(sep) = scanned.iter().rev().find(|r| is_separator(r)) {
+                    rows.insert(0, sep.clone());
+                    outcome = "above";
+                    break;
+                }
+                upper = from;
+            }
+            if outcome == "not_found" && floor == 0 {
+                // Every row above was read: the page is before the first loaded separator.
+                outcome = "none_above";
+            }
+            outcome
+        };
+        // Older rows loaded while the page was read shift every position. Only a successful
+        // re-read with the same anchor confirms the page.
+        match self.driver.read_range(window_title, 0, LOAD_HEAD_ROWS) {
+            Some(Ok(again)) if again.get("status").and_then(|v| v.as_str()) == Some("ok") => {
+                if oldest_anchor(&again, window_title, anchor_rows) != anchor {
+                    let fresh = oldest_anchor(&again, window_title, oldest_anchor_rows(&again));
+                    return Ok(changed("Older rows were loaded while reading; restart at offset 0", &fresh));
+                }
+            }
+            Some(Ok(again)) => return Ok(again),
+            _ => {
+                return Ok(json!({
+                    "status": "blocked",
+                    "source": "macos_accessibility",
+                    "reason": "transcript_changed_during_read",
+                    "databaseCalls": 0,
+                }))
+            }
+        }
+        // The empty spacer under the newest message is not a message row; when the page ends
+        // just above it, look at that last row so the next page is not an empty one.
+        let is_spacer = |r: &Value| {
+            r.get("parts").and_then(|v| v.as_array()).is_some_and(|p| {
+                p.iter().all(|x| matches!(x.get("role").and_then(|r| r.as_str()), Some("AXRow" | "AXCell")))
+            })
+        };
+        let last_index = total.saturating_sub(1);
+        let read_end = rows.iter().filter_map(index).max().map_or(offset as u64, |m| m + 1);
+        let mut spacer_at_end = rows.iter().any(|r| index(r) == Some(last_index) && is_spacer(r));
+        if read_end == last_index && last_index > 0 {
+            if let Some(Ok(tail)) = self.driver.read_range(window_title, last_index as usize, 1) {
+                let tail_rows: Vec<Value> = tail.get("rows").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                spacer_at_end = tail.get("status").and_then(|v| v.as_str()) == Some("ok")
+                    && tail_rows.first().is_some_and(|r| index(r) == Some(last_index) && is_spacer(r));
+            }
+        }
+        let message_total = if spacer_at_end { last_index } else { total };
+        let (mut items, base_kinds): (Vec<Value>, Vec<String>) = rows.iter().map(ax_row_with_base_kind).unzip();
+        crate::macos_rows::annotate_sequence(&rows, &mut items);
+        let mut page_items = Vec::new();
+        let mut page_kinds = Vec::new();
+        for (item, kind) in items.into_iter().zip(base_kinds) {
+            let n = item.get("rowIndex").and_then(|v| v.as_u64());
+            if n.is_some_and(|n| n >= offset as u64 && n < message_total) {
+                page_items.push(item);
+                page_kinds.push(kind);
+            }
+        }
+        let end = (offset as u64 + page_items.len() as u64).max(read_end.min(message_total));
+        let has_more = end < message_total;
+        // The kinds `read` counts (from before the message facts), over this page's rows.
+        let count = |kind: &str| page_kinds.iter().filter(|k| *k == kind).count();
+        Ok(json!({
+            "status": "ok",
+            "source": "macos_accessibility",
+            "windowTitle": window_title,
+            "from": "oldest",
+            "items": page_items,
+            "total": message_total,
+            "limit": limit,
+            "offset": offset,
+            "hasMore": has_more,
+            "nextOffset": if has_more { json!(end) } else { Value::Null },
+            "snapshotId": anchor,
+            "textMessageCount": count("text"),
+            "unclassifiedRowCount": count("unclassified"),
+            "attachmentRowCount": count("attachment"),
+            "coverage": {
+                "scope": "rows_from_oldest_loaded",
+                "exposedRowCount": total,
+                // Where the page's date came from: `page` (a separator in or just above it),
+                // `above` (found by the upward scan), `none_above` (no separator is loaded above
+                // the page), `not_found` (none within the scan limit) or `failed` (a scan read
+                // failed); dates stay null when unknown.
+                "dateSearch": date_search,
+                // Only on the first page (the scan costs up to 120 off-screen rows).
+                "exposedOldestDate": if offset == 0 { json!(self.loaded_oldest_date(window_title)) } else { Value::Null },
+                "historyComplete": false,
+                "consistency": "best_effort",
+            },
+            "databaseCalls": 0,
+            "uiActions": 0,
+            "elapsedMs": started.elapsed().as_millis() as u64,
+        }))
     }
 
     fn read_attachment(
@@ -1570,7 +1903,7 @@ impl<D: AxDriver + 'static> KakaoBackend for AxEngine<D> {
 
         // Parallel reads bounded by `max_workers` (up to 4).
         let worker_count = (max_workers as usize).min(window_titles.len());
-        let items: Vec<Value> = if worker_count <= 1 {
+        let mut items: Vec<Value> = if worker_count <= 1 {
             window_titles
                 .iter()
                 .map(|name| read_one_for_batch(self, name, limit, &prepared, &actual_titles))
@@ -1609,10 +1942,20 @@ impl<D: AxDriver + 'static> KakaoBackend for AxEngine<D> {
         };
 
         let mut cleanup = Vec::new();
+        // A window a sheet blocks stays open: nothing is pressed here. Its result and cleanup
+        // entry say so (`windowLeftOpen` with the `modal` it showed), and the caller may close
+        // it with `close(dismiss_modal=...)` after reading the sheet.
+        let mut left_open: Vec<String> = Vec::new();
         for name in opened.iter().rev() {
             if close_after || opened_unusable.contains(name) {
                 match self.close_room(name) {
-                    Ok(v) => cleanup.push(v),
+                    Ok(mut v) => {
+                        if v.get("reason").and_then(|r| r.as_str()) == Some("modal_dialog_present") {
+                            v["windowLeftOpen"] = json!(true);
+                            left_open.push(name.clone());
+                        }
+                        cleanup.push(v);
+                    }
                     Err(e) => cleanup.push(json!({
                         "status": "failed",
                         "windowTitle": name,
@@ -1622,6 +1965,14 @@ impl<D: AxDriver + 'static> KakaoBackend for AxEngine<D> {
             }
         }
 
+        for (name, item) in window_titles.iter().zip(items.iter_mut()) {
+            let title = actual_titles.get(name).cloned().unwrap_or_else(|| {
+                item.get("windowTitle").and_then(|v| v.as_str()).unwrap_or(name).to_string()
+            });
+            if left_open.contains(&title) {
+                item["windowLeftOpen"] = json!(true);
+            }
+        }
         let succeeded = items
             .iter()
             .filter(|i| i.get("status").and_then(|v| v.as_str()) == Some("ok"))
@@ -1652,11 +2003,77 @@ impl<D: AxDriver + 'static> KakaoBackend for AxEngine<D> {
     }
 
     fn load_more(&self, window_title: &str, pages: i64) -> Result<Value> {
+        self.load_more_with(window_title, pages, true, None)
+    }
+
+    fn load_more_with(
+        &self,
+        window_title: &str,
+        pages: i64,
+        read_after: bool,
+        until_date: Option<&str>,
+    ) -> Result<Value> {
         validate_title(window_title)?;
         validate_integer(pages, "pages", 1, 10)?;
+        if let Some(d) = until_date {
+            validate_iso_date(d, "until_date")?;
+        }
         let _budget = CallBudget::begin();
         let _ui = ui_session(&self.ui_root)?;
-        self.load_history(window_title, pages, true)
+        // The last longer scan for the topmost separator, keyed by the oldest row and the row
+        // count it was made under: loading older rows always raises the count, even when the new
+        // oldest row repeats a short message ("네").
+        type ScanKey = (String, Option<u64>);
+        let scanned: std::cell::RefCell<Option<(ScanKey, Option<String>)>> = std::cell::RefCell::new(None);
+        let deep_date = |check: &HeadCheck| -> Option<String> {
+            let key: ScanKey = (check.top.clone()?, check.rows);
+            // Without a row count the key cannot tell a load apart: scan again.
+            if key.1.is_some() {
+                if let Some((at, date)) = scanned.borrow().as_ref() {
+                    if *at == key {
+                        return date.clone();
+                    }
+                }
+            }
+            let date = self.loaded_oldest_date(window_title);
+            *scanned.borrow_mut() = Some((key, date.clone()));
+            date
+        };
+        let mut head = || {
+            let mut check = self.head_check(window_title);
+            if until_date.is_some() && check.date.is_none() {
+                // The first rows may be partway through a day: look further down for the
+                // topmost separator (again only after older rows loaded).
+                if check.top.is_some() {
+                    check.date = deep_date(&check);
+                }
+            }
+            check
+        };
+        let mut out = load_more_by_step_counts(
+            "macos_accessibility",
+            window_title,
+            pages,
+            read_after,
+            || self.read_messages(window_title, 500, 0, ""),
+            || {
+                let mut args = Map::new();
+                args.insert("windowTitle".to_string(), json!(window_title));
+                self.driver_control("load_older", &args)
+            },
+            Some(&mut head),
+            until_date,
+        )?;
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("readAfter".to_string(), json!(read_after));
+            if !read_after && obj.get("status").and_then(|v| v.as_str()) == Some("ok") {
+                // No transcript read: the oldest loaded day comes from the first rows.
+                let check = self.head_check(window_title);
+                let date = if check.top.is_some() { deep_date(&check) } else { self.loaded_oldest_date(window_title) };
+                obj.insert("exposedOldestDate".to_string(), json!(date));
+            }
+        }
+        Ok(out)
     }
 
     fn search_messages(
@@ -1904,8 +2321,16 @@ fn page_from_snapshot(
             "consistency": "best_effort",
             "exposedRowCount": raw.get("exposedRowCount").cloned().unwrap_or(json!(total)),
             "rowsTruncated": raw.get("rowsTruncated").cloned().unwrap_or(json!(false)),
+            // Oldest date within the rows read (the newest 1000 at most).
             "oldestDate": oldest_date,
             "newestDate": newest_date,
+            // Oldest day loaded in the transcript, also beyond the row limit (the topmost date
+            // separator; `null` when none shows in the first rows).
+            "exposedOldestDate": if truncated {
+                raw.get("exposedOldestDate").cloned().unwrap_or(Value::Null)
+            } else {
+                json!(oldest_date)
+            },
             // The oldest date whose separator was read: rows from before this day were dropped
             // by the row cap (and the undated rows above it may be incomplete).
             "truncatedBefore": if truncated { json!(oldest_date) } else { Value::Null },
@@ -1946,10 +2371,16 @@ pub fn load_more_summary(full: &Value) -> Value {
         full,
         &[
             "status", "reason", "source", "windowTitle", "pagesAttempted", "contentChanged",
-            "exposedRowsBefore", "exposedRowsAfter", "loadStopReason", "endOfHistory",
-            "historyComplete", "databaseCalls",
+            "exposedRowsBefore", "exposedRowsAfter", "loadStopReason", "loadProbe", "untilDate", "readAfter",
+            "endOfHistory", "historyComplete", "databaseCalls",
         ],
     );
+    let exposed_oldest = full
+        .get("exposedOldestDate")
+        .or_else(|| coverage.get("exposedOldestDate"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    out.insert("exposedOldestDate".to_string(), exposed_oldest);
     let steps: Vec<Value> = full
         .get("steps")
         .and_then(|v| v.as_array())
@@ -1963,22 +2394,97 @@ pub fn load_more_summary(full: &Value) -> Value {
     let mut read = pick(&after, &["status", "reason", "snapshotId", "total", "textMessageCount", "attachmentRowCount"]);
     read.extend(pick(
         &coverage,
-        &["exposedRowCount", "rowsTruncated", "rowStart", "rowLimit", "oldestDate", "newestDate", "truncatedBefore"],
+        &["exposedRowCount", "rowsTruncated", "rowStart", "rowLimit", "oldestDate", "newestDate", "truncatedBefore", "exposedOldestDate"],
     ));
     if let Some(w) = after.get("warning").filter(|w| !w.is_null()) {
         out.insert("warning".to_string(), w.clone());
     }
     out.insert("snapshotId".to_string(), after.get("snapshotId").cloned().unwrap_or(Value::Null));
-    out.insert("after".to_string(), Value::Object(read));
+    let read_after = !after.is_null();
+    if read_after {
+        out.insert("after".to_string(), Value::Object(read));
+    }
     out.insert("itemsIncluded".to_string(), json!(false));
     out.insert(
         "next".to_string(),
-        json!("Read the rows with kakaotalk_ax_read(window_title, limit, offset, snapshot_id)."),
+        json!(if read_after {
+            "Read the rows with kakaotalk_ax_read(window_title, limit, offset, snapshot_id)."
+        } else {
+            "Load more by calling again, or read the rows with kakaotalk_ax_read(window_title, limit, offset=0), from=\"oldest\" for the oldest first; later pages need the snapshotId it returns."
+        }),
     );
     Value::Object(out)
 }
 
 impl<D: AxDriver + 'static> AxEngine<D> {
+    /// The room search may list more rooms than fit on screen (a short member name of an unnamed
+    /// group chat matches many rooms), and `open` only sees the visible rows. Reads the whole
+    /// result list by scrolling it and, when exactly one room has the requested name, opens that
+    /// row (`rowIndex`). Otherwise `first` (the visible-rows result) keeps its reason, replaced
+    /// by why the scrolled list could not pick a room when it was read.
+    fn open_room_in_scrolled_results(
+        &self,
+        window_title: &str,
+        args: &Map<String, Value>,
+        first: Value,
+    ) -> Result<Value> {
+        let mut list_args = Map::new();
+        list_args.insert("scroll".to_string(), json!(true));
+        list_args.insert("limit".to_string(), json!(MAX_ROOM_SCROLL_LIMIT));
+        list_args.insert("namesOnly".to_string(), json!(true));
+        let listed = self.driver_control("rooms", &list_args)?;
+        let mut out = first.as_object().cloned().unwrap_or_default();
+        let mut scroll = Map::new();
+        scroll.insert("status".to_string(), listed.get("status").cloned().unwrap_or(Value::Null));
+        for key in ["reason", "reportedRowCount", "itemsCollected", "stopReason", "scrollRestored"] {
+            if let Some(v) = listed.get(key) {
+                scroll.insert(key.to_string(), v.clone());
+            }
+        }
+        if listed.get("status").and_then(|v| v.as_str()) != Some("ok") {
+            out.insert("roomSearchScroll".to_string(), Value::Object(scroll));
+            return Ok(Value::Object(out));
+        }
+        let items = listed.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let rows: Vec<(&str, Option<i64>)> = items
+            .iter()
+            .map(|item| {
+                (
+                    item.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                    item.get("rowIndex").and_then(|v| v.as_i64()),
+                )
+            })
+            .collect();
+        let complete = listed.get("historyComplete") == Some(&Value::Bool(true));
+        match crate::macos_ax_logic::pick_room_in_results(window_title, &rows, complete) {
+            Ok((index, other_type_listed)) => {
+                let mut open_args = args.clone();
+                open_args.insert("rowIndex".to_string(), json!(index));
+                // Rows of the other type may be off screen once the row is revealed; the driver
+                // must still refuse an open window titled with the bare name.
+                if other_type_listed {
+                    open_args.insert("otherTypeListed".to_string(), json!(true));
+                }
+                let opened = self.driver_control("open", &open_args)?;
+                let mut out = opened.as_object().cloned().unwrap_or_default();
+                scroll.insert("rowIndex".to_string(), json!(index));
+                out.insert("roomSearchScroll".to_string(), Value::Object(scroll));
+                Ok(Value::Object(out))
+            }
+            Err((reason, type_mismatch)) => {
+                out.insert("status".to_string(), json!("blocked"));
+                out.insert("reason".to_string(), json!(reason));
+                if reason == "room_not_in_exposed_list" {
+                    out.insert("roomTypeMismatch".to_string(), json!(type_mismatch));
+                } else {
+                    out.remove("roomTypeMismatch");
+                }
+                out.insert("roomSearchScroll".to_string(), Value::Object(scroll));
+                Ok(Value::Object(out))
+            }
+        }
+    }
+
     /// Puts the room search back the way `open_room` found it: the same query, and the bar open
     /// or closed as before (an empty query with a closed bar closes the bar).
     fn restore_room_search(&self, query: &str, was_open: bool) -> Result<Value> {
@@ -1989,6 +2495,44 @@ impl<D: AxDriver + 'static> AxEngine<D> {
             args.insert("keepOpen".to_string(), json!(true));
         }
         self.control_locked("search_rooms", args)
+    }
+
+    /// The first rows after a load step: row count, oldest row and a date separator among them.
+    /// Empty when the driver cannot read a range (progress then falls back to row counts).
+    fn head_check(&self, window_title: &str) -> HeadCheck {
+        let Some(Ok(raw)) = self.driver.read_range(window_title, 0, LOAD_HEAD_ROWS) else {
+            return HeadCheck::default();
+        };
+        if raw.get("status").and_then(|v| v.as_str()) != Some("ok") {
+            return HeadCheck::default();
+        }
+        let rows: Vec<Value> = raw.get("rows").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        HeadCheck {
+            rows: raw.get("exposedRowCount").and_then(|v| v.as_u64()),
+            top: crate::macos_rows::row_anchor(&rows),
+            date: crate::macos_rows::head_oldest_date(&rows),
+        }
+    }
+
+    /// The topmost loaded date separator's date, scanning the first rows down in chunks of ten
+    /// (up to [`crate::macos_ax_logic::OLDEST_DATE_SCAN_ROWS`]); `None` when none shows.
+    fn loaded_oldest_date(&self, window_title: &str) -> Option<String> {
+        let mut start = 0usize;
+        while start < crate::macos_ax_logic::OLDEST_DATE_SCAN_ROWS {
+            let raw = self.driver.read_range(window_title, start, 10)?.ok()?;
+            if raw.get("status").and_then(|v| v.as_str()) != Some("ok") {
+                return None;
+            }
+            let rows: Vec<Value> = raw.get("rows").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            if rows.is_empty() {
+                return None;
+            }
+            if let Some(date) = crate::macos_rows::head_oldest_date(&rows) {
+                return Some(date);
+            }
+            start += rows.len();
+        }
+        None
     }
 
     /// Request older history `pages` times, judging progress from each step's `AXRows` counts.
@@ -2036,7 +2580,7 @@ where
     FStep: FnMut() -> Result<Value>,
 {
     if let LoadProbe::StepCounts { final_read } = probe {
-        return load_more_by_step_counts(source, window_title, pages, final_read, read_fn, step_fn);
+        return load_more_by_step_counts(source, window_title, pages, final_read, read_fn, step_fn, None, None);
     }
     let before = read_fn()?;
     if before.get("status").and_then(|v| v.as_str()) != Some("ok") {
@@ -2090,6 +2634,59 @@ where
     }))
 }
 
+/// The first rows of the transcript as `load_more` checks them after each step (no full read).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HeadCheck {
+    /// The transcript's row count when the first rows were read.
+    pub rows: Option<u64>,
+    /// The oldest non-empty row ([`crate::macos_rows::row_anchor`]): it changes only when older
+    /// rows load.
+    pub top: Option<String>,
+    /// The date of a date separator among the first rows.
+    pub date: Option<String>,
+}
+
+/// A row-count jump at least this large is a load, not new messages arriving at the bottom.
+const LOAD_MIN_ROWS: u64 = 5;
+/// First rows looked at after each `load_more` step.
+const LOAD_HEAD_ROWS: usize = 6;
+/// Rows read above a `from=oldest` page for its date and sender context.
+const READ_FROM_OLDEST_CONTEXT_ROWS: usize = 30;
+/// How far above that a `from=oldest` page looks for its date separator.
+const READ_FROM_OLDEST_DATE_SCAN_ROWS: usize = 300;
+
+/// How many of the first rows a new `from=oldest` token covers: those far enough from the
+/// bottom that new messages cannot reach them (at least the first row, at most
+/// [`LOAD_HEAD_ROWS`]). The count is kept in the token, so later pages compare the same rows
+/// however many rows arrive below.
+fn oldest_anchor_rows(head: &Value) -> usize {
+    let total = head.get("exposedRowCount").and_then(|v| v.as_u64()).unwrap_or(0);
+    let far = (0..LOAD_HEAD_ROWS as u64).filter(|i| i + 2 * LOAD_HEAD_ROWS as u64 <= total).count();
+    far.clamp(1, LOAD_HEAD_ROWS)
+}
+
+/// The row count a `from=oldest` token was made with (its first hex digit), if it is one.
+fn oldest_anchor_rows_of(token: &str) -> Option<usize> {
+    let n = token.chars().next()?.to_digit(16)? as usize;
+    (1..=LOAD_HEAD_ROWS).contains(&n).then_some(n)
+}
+
+/// The `from=oldest` page token: the number of rows it covers (first hex digit) and a digest of
+/// the window title and those first `rows` rows (without layout verdicts or unread counts), so a
+/// newly loaded top row that repeats a short message ("네") still changes it, new messages
+/// below never do, and another room's token does not match.
+fn oldest_anchor(head: &Value, window_title: &str, rows: usize) -> String {
+    let all: Vec<Value> = head.get("rows").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let anchors: Vec<Option<String>> = all
+        .iter()
+        .filter(|r| r.get("rowIndex").and_then(|v| v.as_u64()).is_some_and(|i| i < rows as u64))
+        .map(|r| crate::macos_rows::row_anchor(std::slice::from_ref(r)))
+        .collect();
+    let digest = legacy_snapshot_id(&json!({"from": "oldest", "title": window_title, "anchors": anchors}));
+    format!("{rows:x}{}", &digest[1..])
+}
+
+#[allow(clippy::too_many_arguments)]
 fn load_more_by_step_counts<FRead, FStep>(
     source: &str,
     window_title: &str,
@@ -2097,17 +2694,31 @@ fn load_more_by_step_counts<FRead, FStep>(
     final_read: bool,
     mut read_fn: FRead,
     mut step_fn: FStep,
+    mut head_fn: Option<&mut dyn FnMut() -> HeadCheck>,
+    until_date: Option<&str>,
 ) -> Result<Value>
 where
     FRead: FnMut() -> Result<Value>,
     FStep: FnMut() -> Result<Value>,
 {
     let count = |step: &Value, key: &str| step.get(key).and_then(|v| v.as_u64());
+    let reached = |check: &HeadCheck| match (until_date, check.date.as_deref()) {
+        (Some(until), Some(date)) => date <= until,
+        _ => false,
+    };
     let mut steps = Vec::new();
     let mut first_before: Option<u64> = None;
     let mut last_after: Option<u64> = None;
     let mut load_stop = "page_limit";
+    let mut head = head_fn.as_mut().map(|f| f());
+    let mut first_rows_checked = head.as_ref().is_some_and(|h| h.top.is_some());
+    if head.as_ref().is_some_and(&reached) {
+        load_stop = "until_date";
+    }
     for _ in 0..pages {
+        if load_stop == "until_date" {
+            break;
+        }
         if crate::macos_ax_logic::call_budget_exhausted() {
             load_stop = "tool_call_time_limit";
             break;
@@ -2123,13 +2734,42 @@ where
         if first_before.is_none() {
             first_before = before;
         }
+        let previous_after = last_after;
         last_after = after.or(last_after);
-        // Not an end-of-history claim: the app may simply not have loaded anything this time.
-        if let (Some(b), Some(a)) = (before, after) {
-            if a <= b {
-                load_stop = "no_new_rows";
-                break;
+        let Some(head_fn) = head_fn.as_mut() else {
+            // Without a look at the first rows: any growth counts. Not an end-of-history
+            // claim: the app may simply not have loaded anything this time.
+            if let (Some(b), Some(a)) = (before, after) {
+                if a <= b {
+                    load_stop = "no_new_rows";
+                    break;
+                }
             }
+            continue;
+        };
+        let check = head_fn();
+        first_rows_checked &= check.top.is_some();
+        if reached(&check) {
+            load_stop = "until_date";
+            break;
+        }
+        // Older rows loaded when the oldest row changed, or when the count jumped by more than
+        // a few new messages at the bottom could explain (a load brings dozens of rows).
+        let jumped = matches!((before, after), (Some(b), Some(a)) if a >= b + LOAD_MIN_ROWS)
+            || matches!((previous_after, before), (Some(p), Some(b)) if b >= p + LOAD_MIN_ROWS);
+        let previous_top = head.as_ref().and_then(|h| h.top.clone());
+        let grew = match (&previous_top, &check.top) {
+            (Some(prev), Some(now)) => prev != now || jumped,
+            _ => matches!((before, after), (Some(b), Some(a)) if a > b),
+        };
+        if check.top.is_some() {
+            head = Some(check);
+        }
+        // Not an end-of-history claim: the app may simply not have loaded anything this time;
+        // the caller can call again.
+        if !grew {
+            load_stop = "no_new_rows";
+            break;
         }
     }
     let mut out = Map::new();
@@ -2138,9 +2778,20 @@ where
     out.insert("windowTitle".to_string(), json!(window_title));
     out.insert("pagesAttempted".to_string(), json!(steps.len()));
     out.insert("steps".to_string(), Value::Array(steps.clone()));
-    out.insert("loadProbe".to_string(), json!("step_row_counts"));
+    // `first_rows`: progress judged by the oldest row; `step_row_counts` when the first rows
+    // could not be read (any growth then counts, and `until_date` cannot stop the load).
+    let probe = if head_fn.is_some() && first_rows_checked { "first_rows" } else { "step_row_counts" };
+    out.insert("loadProbe".to_string(), json!(probe));
     out.insert("loadStopReason".to_string(), json!(load_stop));
+    if let Some(until) = until_date {
+        out.insert("untilDate".to_string(), json!(until));
+    }
     let mut exposed_after = last_after.map(Value::from);
+    if first_before.is_none() {
+        // No step ran (`until_date` already loaded): the first look counted the rows.
+        first_before = head.as_ref().and_then(|h| h.rows);
+        exposed_after = first_before.map(Value::from);
+    }
     if final_read {
         let after = read_fn()?;
         if after.get("status").and_then(|v| v.as_str()) != Some("ok") {

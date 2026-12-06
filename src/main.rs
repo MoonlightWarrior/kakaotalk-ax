@@ -49,6 +49,9 @@ enum AxMethod {
     Folders,
     SearchRooms,
     OpenRoom,
+    OpenFriendChat,
+    Friends,
+    FriendAvatar,
     CloseRoom,
     Members,
     ReadMessages,
@@ -69,6 +72,9 @@ impl AxMethod {
             Self::Folders => "folders",
             Self::SearchRooms => "search_rooms",
             Self::OpenRoom => "open_room",
+            Self::OpenFriendChat => "open_friend_chat",
+            Self::Friends => "friends",
+            Self::FriendAvatar => "friend_avatar",
             Self::CloseRoom => "close_room",
             Self::Members => "members",
             Self::ReadMessages => "read_messages",
@@ -92,7 +98,7 @@ enum Command {
         #[arg(long, value_enum, default_value = "send")]
         kind: BuildKind,
     },
-    /// Invoke one of the 15 KakaoTalk AX methods with an optional UTF-8 JSON args file
+    /// Invoke one of the 18 KakaoTalk AX methods with an optional UTF-8 JSON args file
     #[command(name = "ax-call")]
     AxCall {
         #[arg(value_enum)]
