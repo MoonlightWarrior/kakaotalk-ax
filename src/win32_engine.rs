@@ -63,6 +63,39 @@ const SETTLE_SECS: f64 = 2.5;
 /// its main window has just come out of the tray (1.5 s was too short on a real PC, 12/02).
 const ROW_OPEN_WAIT_SECS: f64 = 6.0;
 
+/// With `KAX_DEBUG_DIR` set, saves what a room-list read saw: the captured list (PNG) and,
+/// as JSON, the DPI, every OCR call in order (crop size and lines) and the rows it produced.
+/// For diagnosing OCR on one PC; off unless the variable is set, and failures are ignored.
+fn dump_room_list(frame: &crate::win32_image::Frame, dpi: u32, ocr_log: &[Value], items: &[RoomItem]) {
+    let Some(dir) = std::env::var_os("KAX_DEBUG_DIR") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    if let Ok(png) = frame.png() {
+        let _ = std::fs::write(dir.join(format!("rooms-{stamp}.png")), png);
+    }
+    let report = json!({
+        "dpi": dpi,
+        "frame": [frame.width, frame.height],
+        "ocr": ocr_log,
+        "items": items.iter().map(|i| {
+            let mut v = i.to_public_json();
+            v["point"] = json!([i.point.0, i.point.1]);
+            v
+        }).collect::<Vec<_>>(),
+    });
+    if let Ok(text) = serde_json::to_string_pretty(&report) {
+        let _ = std::fs::write(dir.join(format!("rooms-{stamp}.json")), text);
+    }
+}
+
 fn compact_ws(value: &str) -> String {
     value.chars().filter(|c| !c.is_whitespace()).collect()
 }
@@ -542,10 +575,19 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> WindowsAx<A, C, O> {
         let dpi = self.api.get_dpi_for_window(hwnd);
         let dpi = if dpi == 0 { 96 } else { dpi };
         let mut ocr_err: Option<KaxError> = None;
+        let mut ocr_log: Vec<Value> = Vec::new();
         let items = room_items(
             &frame,
             |crop| match self.ocr.recognize("ko", crop) {
-                Ok(lines) => lines,
+                Ok(lines) => {
+                    ocr_log.push(json!({
+                        "crop": [crop.width, crop.height],
+                        "lines": lines.iter().map(|l| json!({
+                            "text": l.text, "x": l.x, "y": l.y, "width": l.width, "height": l.height,
+                        })).collect::<Vec<_>>(),
+                    }));
+                    lines
+                }
                 Err(e) => {
                     if ocr_err.is_none() {
                         ocr_err = Some(e);
@@ -555,6 +597,7 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> WindowsAx<A, C, O> {
             },
             dpi,
         );
+        dump_room_list(&frame, dpi, &ocr_log, &items);
         if let Some(err) = ocr_err {
             return Err(err);
         }

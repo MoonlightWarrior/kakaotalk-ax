@@ -391,3 +391,55 @@ fn row_hash_tells_apart_default_avatar_rooms_with_same_length_names() {
         assert!(!row_hash_matches(&a, &b), "{a} vs {b} ({other:?})");
     }
 }
+
+#[test]
+fn rows_follow_the_row_pitch_when_a_profile_picture_is_pale() {
+    // 12/07 on a real PC: 조준우's mostly white picture was never found as an avatar, so the
+    // row was missing; 이강훈's pale default picture was found in part, so its row was cut
+    // off-centre and the name read as the preview.
+    let dark = (40, 60, 90);
+    let mut rects = vec![
+        (20, 9, 69, 61, dark),     // row 0
+        (20, 79, 69, 103, dark),   // row 1: only the top of a pale picture differs from white
+        // row 2: no avatar found at all
+        (20, 219, 69, 271, dark),  // row 3
+    ];
+    for (row, picks) in [[0usize, 1, 2], [3, 2, 4], [1, 0, 4], [2, 3, 0]].iter().enumerate() {
+        rects.extend(syllables(row * 70 + 16, picks));
+    }
+    let picture = make_frame(325, 350, &rects); // row 4 (280..350) is empty list space
+    let mut crops = Vec::new();
+    let items = room_items(
+        &picture,
+        |crop| {
+            crops.push(crop.height);
+            vec![OcrLine { text: format!("방{}", crops.len()), x: 4.0, y: 32.0, width: 60.0, height: 26.0 }]
+        },
+        96,
+    );
+    assert_eq!(items.iter().map(|i| i.point.1).collect::<Vec<_>>(), vec![35, 105, 175, 245]);
+    assert_eq!(items.iter().map(|i| i.row_index).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+    assert_eq!(items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), vec!["방1", "방2", "방3", "방4"]);
+    assert!(crops.iter().all(|&h| h == 140), "every row crop is one row high (2x)");
+}
+
+#[test]
+fn a_date_in_the_time_column_stays_out_of_the_name() {
+    // "이준혁 2025-12-05": a date is wider than a time and starts left of the old cutoff.
+    let mut rects = vec![(20, 9, 69, 61, (0, 0, 0))];
+    rects.extend(syllables(16, &[0, 1, 2]));
+    let picture = make_frame(325, 70, &rects);
+    let items = room_items(
+        &picture,
+        |_| {
+            vec![
+                OcrLine { text: "이준혁".into(), x: 4.0, y: 32.0, width: 80.0, height: 26.0 },
+                // In 2x crop pixels: x 2*(250-78) = 344, 2*60 wide, ending at 311 (the crop's right).
+                OcrLine { text: "2025-12-05".into(), x: 344.0, y: 30.0, width: 120.0, height: 20.0 },
+            ]
+        },
+        96,
+    );
+    assert_eq!(items[0].name, "이준혁");
+    assert_eq!(items[0].preview, None);
+}

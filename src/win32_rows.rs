@@ -462,6 +462,114 @@ fn strip_self_prefix(name: String, is_self: bool) -> String {
     name
 }
 
+/// The rows of the room list as centre lines, from the avatar runs and the row pitch. Rows are
+/// evenly spaced, but an avatar is only found where its pixels differ from the background, so a
+/// pale or mostly white profile picture is found in part or not at all. So: the pitch comes from
+/// neighbouring full avatars; a partial avatar inside the list is snapped onto that spacing; and
+/// a slot with no avatar between two rows (or past the last one) is a row when `has_text` finds
+/// text in it. Avatar runs cut by the frame edge keep their own centre, as before.
+pub fn row_centers<T>(
+    frame: &Frame,
+    avatars: &[(usize, usize)],
+    expected_height: usize,
+    scale: f64,
+    has_text: T,
+) -> (usize, Vec<usize>)
+where
+    T: Fn(usize, usize) -> bool,
+{
+    if avatars.is_empty() {
+        return (expected_height, Vec::new());
+    }
+    let mut heights: Vec<usize> = avatars.iter().map(|(a, b)| b - a).collect();
+    heights.sort_unstable();
+    let typical = heights[heights.len() / 2];
+    let slack = ((4.0 * scale).round() as usize).max(2);
+    let inside = |&(a, b): &(usize, usize)| a > 0 && b < frame.height;
+    let full = |r: &(usize, usize)| inside(r) && (r.1 - r.0).abs_diff(typical) <= slack;
+    let mid = |&(a, b): &(usize, usize)| (a + b) as f64 / 2.0;
+
+    let expected = expected_height as f64;
+    let mut steps: Vec<f64> = avatars
+        .windows(2)
+        .filter(|w| full(&w[0]) && full(&w[1]))
+        .map(|w| mid(&w[1]) - mid(&w[0]))
+        .filter(|d| *d >= 0.8 * expected && *d <= 1.25 * expected)
+        .collect();
+    steps.sort_by(|a, b| a.total_cmp(b));
+    let pitch = steps.get(steps.len() / 2).copied().unwrap_or(expected);
+
+    // Snap partial avatars inside the list onto the spacing of the nearest full one.
+    let mut centers: Vec<f64> = Vec::with_capacity(avatars.len());
+    for (i, run) in avatars.iter().enumerate() {
+        let m = mid(run);
+        if full(run) || !inside(run) {
+            centers.push(m);
+            continue;
+        }
+        let anchor = avatars[..i]
+            .iter()
+            .rev()
+            .chain(avatars[i + 1..].iter())
+            .filter(|r| full(r))
+            .map(mid)
+            .min_by(|a, b| (a - m).abs().total_cmp(&(b - m).abs()));
+        let snapped = anchor.map(|a| a + ((m - a) / pitch).round() * pitch);
+        centers.push(match snapped {
+            Some(sn) if (sn - m).abs() <= 0.3 * pitch => sn,
+            _ => m,
+        });
+    }
+
+    let half = pitch / 2.0;
+    let text_at = |c: f64| {
+        let top = (c - half).max(0.0) as usize;
+        let bottom = ((c + half) as usize).min(frame.height);
+        bottom > top && has_text(top, bottom)
+    };
+    let edge = 12.0 * scale;
+    let mut rows: Vec<f64> = Vec::with_capacity(centers.len() + 4);
+    // Above the first avatar.
+    let mut above = Vec::new();
+    let mut c = centers[0] - pitch;
+    while c - edge >= 0.0 && text_at(c) {
+        above.push(c);
+        c -= pitch;
+    }
+    rows.extend(above.into_iter().rev());
+    // Between avatars: only where the gap is a whole number of rows.
+    for (i, &m) in centers.iter().enumerate() {
+        if let Some(&prev) = centers[..i].last() {
+            let gap = m - prev;
+            let k = (gap / pitch).round();
+            if k >= 2.0 && (gap - k * pitch).abs() <= 0.15 * pitch {
+                for j in 1..k as usize {
+                    let c = prev + gap * j as f64 / k;
+                    if text_at(c) {
+                        rows.push(c);
+                    }
+                }
+            }
+        }
+        rows.push(m);
+    }
+    // Below the last avatar.
+    let mut c = centers[centers.len() - 1] + pitch;
+    while c + edge <= frame.height as f64 && text_at(c) {
+        rows.push(c);
+        c += pitch;
+    }
+    let pitch_px = pitch.round().max(1.0) as usize;
+    let mut out: Vec<usize> = Vec::with_capacity(rows.len());
+    for c in rows {
+        let c = c.round().max(0.0) as usize;
+        if out.last().map_or(true, |&last| c > last + pitch_px / 2) {
+            out.push(c);
+        }
+    }
+    (pitch_px, out)
+}
+
 pub fn room_items<F>(frame: &Frame, mut recognize: F, dpi: u32) -> Vec<RoomItem>
 where
     F: FnMut(&Frame) -> Vec<OcrLine>,
@@ -524,26 +632,25 @@ where
         return Vec::new();
     }
 
-    let first_mid = (avatars[0].0 + avatars[0].1) / 2;
-    let origin = first_mid.saturating_sub(expected_height / 2);
+    let right = frame
+        .width
+        .saturating_sub((14.0 * scale).round() as usize)
+        .max(text_left + 1)
+        .min(frame.width);
+    let text_right_px = right
+        .saturating_sub((55.0 * scale).round() as usize)
+        .max(text_left + (50.0 * scale).round() as usize);
+    // Where to look for a row's text lines: the left part of the text column, well clear of
+    // the time column (a date like "2025-12-05" is wider than a time and reaches into it).
+    let line_x = (text_left, text_right_px.min(text_left + (160.0 * scale).round() as usize));
+    let (pitch, centers) = row_centers(frame, &avatars, expected_height, scale, |top, bottom| {
+        !text_lines(frame, top, bottom, line_x, bg_x, scale).is_empty()
+    });
 
     let mut items = Vec::new();
-    for (index, (a, b)) in avatars.into_iter().enumerate() {
-        let midpoint = (a + b) / 2;
-        let top = if index == 0 {
-            origin
-        } else {
-            midpoint.saturating_sub(expected_height / 2)
-        };
-        let bottom = frame
-            .height
-            .min(midpoint + expected_height / 2)
-            .min(top + expected_height);
-        let right = frame
-            .width
-            .saturating_sub((14.0 * scale).round() as usize)
-            .max(text_left + 1)
-            .min(frame.width);
+    for (index, midpoint) in centers.into_iter().enumerate() {
+        let top = midpoint.saturating_sub(pitch / 2);
+        let bottom = frame.height.min(top + pitch);
         let is_self = self_badge_present(frame, top, bottom, dpi);
         let Ok(mut cropped) = frame.crop(text_left, top, right, bottom) else {
             continue;
@@ -560,9 +667,6 @@ where
             );
         }
         let raw_lines = recognize(&cropped.scale(2));
-        let text_right_px = right
-            .saturating_sub((55.0 * scale).round() as usize)
-            .max(text_left + (50.0 * scale).round() as usize);
         let text_right = text_right_px as f64;
         let name_limit = 30.0 * scale;
         let mut lines: Vec<OcrLine> = raw_lines
@@ -574,7 +678,9 @@ where
                 width: l.width / 2.0,
                 height: l.height / 2.0,
             })
-            .filter(|l| l.x < text_right)
+            // By the middle, not the left edge: a date in the time column ("2025-12-05") is
+            // wide enough to start left of `text_right`.
+            .filter(|l| l.x + l.width / 2.0 < text_right)
             .collect();
         lines.sort_by(|a, b| {
             a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x))
@@ -591,7 +697,7 @@ where
 
         // The row's text lines from pixels, relative to the row top: the first is the name.
         let ink_lines: Vec<(f64, f64)> =
-            text_lines(frame, top, bottom, (text_left, text_right_px), bg_x, scale)
+            text_lines(frame, top, bottom, line_x, bg_x, scale)
                 .into_iter()
                 .map(|(a, b)| ((a - top) as f64, (b - top) as f64))
                 .collect();
